@@ -473,6 +473,7 @@ function writeJsonAtomic(file, value) {
 
 function writeComments(relPath, data) {
   writeJsonAtomic(commentsFile(relPath), { ...data, path: relPath });
+  pruneAgentJobs(relPath, data);
 }
 
 // Previous versions live beside the comment stores, one directory per file
@@ -796,6 +797,25 @@ function wakeAgentWaiters() {
   for (const waiter of [...agentWaiters]) deliverAgentJob(waiter);
 }
 
+// Every comment write passes through here, so a queued snapshot never holds a
+// thread that has since been resolved or deleted, and a job with nothing left
+// to address is dropped even if its agent never acks. A lease is kept: the
+// remaining snapshot is a subset of what the agent already received.
+function pruneAgentJobs(relPath, data) {
+  const open = new Set(activeComments(data).filter((comment) => !comment.resolved).map((comment) => comment.id));
+  const jobs = readAgentQueue();
+  let changed = false;
+  const kept = jobs.filter((job) => {
+    if (job.file !== relPath) return true;
+    const comments = job.comments.filter((comment) => open.has(comment.id));
+    if (comments.length === job.comments.length) return true;
+    changed = true;
+    job.comments = comments;
+    return comments.length > 0;
+  });
+  if (changed) writeAgentQueue(kept);
+}
+
 function migrateAgentJobs(oldRel, newRel) {
   const jobs = readAgentQueue();
   let changed = false;
@@ -1075,9 +1095,12 @@ router.post('/api/agent/jobs/:jobId/ack', (req, res) => {
   const leaseId = typeof req.body?.leaseId === 'string' ? req.body.leaseId : '';
   if (!leaseId) return res.status(400).json({ error: 'leaseId is required' });
   const jobs = readAgentQueue();
-  const index = jobs.findIndex((job) => job.id === req.params.jobId && agentCanReceive(job, identity));
-  if (index === -1) return res.status(404).json({ error: 'job not found' });
+  const index = jobs.findIndex((job) => job.id === req.params.jobId);
+  // Resolving or deleting a job's last comment removes the job, so an agent
+  // that resolves everything before acking finds nothing left to remove.
+  if (index === -1) return res.json({ acknowledged: true, id: req.params.jobId, alreadyRemoved: true });
   const job = jobs[index];
+  if (!agentCanReceive(job, identity)) return res.status(404).json({ error: 'job not found' });
   if (!job.lease || job.lease.id !== leaseId) return res.status(409).json({ error: 'lease does not match' });
   if (leaseExpired(job)) return res.status(409).json({ error: 'lease expired; poll again before acknowledging' });
   jobs.splice(index, 1);
