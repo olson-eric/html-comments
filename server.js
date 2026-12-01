@@ -23,6 +23,8 @@ Environment:
   UPLOADS_ENABLED       Set to 1 to enable the upload/delete API (default: off, read-only)
   UPLOAD_MAX_BYTES      Max upload size in bytes (default: 20971520 = 20MB)
   VERSIONS_KEEP         Previous versions kept per file when an upload replaces it (default: 20)
+  NO_CACHE_PATHS        Comma-separated file paths, relative to <html-dir>, that /raw/
+                        serves with no-store headers, e.g. index.html (default: none)
   TRUST_IDENTITY_HEADER Header carrying a verified identity from your auth proxy,
                         e.g. X-Forwarded-Email (default: unset, never trusted)
   REQUIRE_IDENTITY      Set to 1 to reject (401) every request without one valid
@@ -62,6 +64,16 @@ const VERSIONS_KEEP = (() => {
   const n = parseInt(process.env.VERSIONS_KEEP, 10);
   return Number.isFinite(n) && n >= 0 ? n : 20;
 })();
+
+// Files /raw/ serves with no-store, for generated pages a browser must never
+// keep, normalized the same way resolveAsset normalizes the requested path.
+const NO_CACHE_PATHS = new Set(
+  String(process.env.NO_CACHE_PATHS || '')
+    .split(',')
+    .map((p) => p.trim())
+    .filter(Boolean)
+    .map((p) => path.posix.normalize(p.replace(/\\/g, '/')))
+);
 
 // Name of a request header carrying a verified identity (e.g.
 // X-Forwarded-Email set by an authenticating reverse proxy). Only trust it
@@ -1853,6 +1865,12 @@ router.get(/^\/raw\/(.+)$/, (req, res, next) => {
   // no permissions; anything that IS a doc kind gets the same gate as the
   // rest of the API so restricted pages can't be fetched by real filename.
   if (fileKind(f.rel) && !canRead(req, f.rel)) return res.status(404).send('not found');
+  // sendFile keeps a Cache-Control that is already set.
+  if (NO_CACHE_PATHS.has(f.rel)) {
+    res.set('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    res.set('Pragma', 'no-cache');
+    res.set('Expires', '0');
+  }
   if (LOG_COUNTS) return sendFileCounted(req, res, next, f.abs, req.query.download === '1' ? path.basename(f.rel) : null);
   if (req.query.download === '1') return res.download(f.abs, path.basename(f.rel));
   res.sendFile(f.abs);
