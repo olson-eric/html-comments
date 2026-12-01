@@ -18,6 +18,14 @@ function encodePath(rel) {
   return rel.split('/').map(encodeURIComponent).join('/');
 }
 
+// The name typed in the viewer, sent so the upload event carries it on
+// deployments without an identity header. Percent-encoded because header
+// values must be Latin-1.
+function authorHeaders() {
+  const name = (localStorage.getItem('hc:author') || '').trim();
+  return name ? { 'X-Upload-Author': encodeURIComponent(name) } : {};
+}
+
 function setStatus(text, error = false) {
   status.textContent = text;
   status.classList.toggle('editor-error', error);
@@ -105,7 +113,7 @@ async function create() {
     }
     const res = await fetch(`api/upload/${encodePath(rel)}`, {
       method: 'PUT',
-      headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+      headers: { 'Content-Type': 'text/plain; charset=utf-8', ...authorHeaders() },
       body: source.value,
     });
     const result = await res.json().catch(() => ({}));
