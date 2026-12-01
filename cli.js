@@ -9,6 +9,9 @@ const DEFAULT_HEADERS = process.env.HTML_COMMENTS_TOKEN
   ? { Authorization: `Bearer ${process.env.HTML_COMMENTS_TOKEN}` }
   : {};
 const DEFAULT_AUTHOR = process.env.HTML_COMMENTS_AUTHOR || 'agent';
+// Names the agent on writes whose body has no author field (publish, resolve,
+// queue), so their change-feed events carry it when no identity header is set.
+const AUTHOR_HEADERS = { 'X-Author': encodeURIComponent(DEFAULT_AUTHOR) };
 // Fits under common agent tool-call limits; agents re-run poll to keep waiting.
 const DEFAULT_POLL_TIMEOUT = 60;
 const COMMANDS = new Set(['serve', 'list', 'show', 'queue', 'poll', 'ack', 'reply', 'resolve', 'publish', 'fetch', 'versions', 'restore', 'updates', 'open', 'help']);
@@ -141,6 +144,7 @@ function help() {
       'html-comments list [--status open|resolved|uncommented|all]': 'List documents',
       'html-comments show <doc> [--content]': 'Show a document and its threads, optionally including rendered HTML',
       'html-comments queue': 'Non-destructively list queued feedback',
+      'html-comments queue <doc> [--source name]': 'Queue a document\'s open comments for an agent, recording who queued them (default source: cli)',
       'html-comments poll [--path doc] [--timeout seconds] [--lease seconds]': `Lease a feedback batch, waiting up to ${DEFAULT_POLL_TIMEOUT}s by default; with --path and nothing queued, return that page's open comments`,
       'html-comments ack <job-id> <lease-id>': 'Acknowledge and remove a completed feedback batch',
       'html-comments reply <doc> <comment-id> <text> [--resolve] [--reopen] [--stdin]': 'Reply, optionally resolving atomically; a reply leaves a resolved thread resolved unless --reopen is passed',
@@ -155,7 +159,7 @@ function help() {
     options: {
       '--server <url>': 'Override HTML_COMMENTS_URL',
       HTML_COMMENTS_TOKEN: 'Optional bearer token sent without displaying it',
-      HTML_COMMENTS_AUTHOR: 'Reply and publish author when no verified proxy identity is present (default: agent)',
+      HTML_COMMENTS_AUTHOR: 'Author of replies and of publish, resolve, and queue events when no verified proxy identity is present (default: agent)',
       HTML_COMMENTS_STATE: `Where publish remembers what it last wrote (default: ${STATE_FILE})`,
     },
   });
@@ -223,7 +227,17 @@ async function main() {
   }
 
   if (command === 'queue') {
+    const source = takeOption(args, '--source', 'cli');
+    const doc = args.shift();
     if (args.length) throw new Error(`unknown argument: ${args[0]}`);
+    if (doc) {
+      const queued = await request(server, '/api/agent/queue', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...AUTHOR_HEADERS },
+        body: JSON.stringify({ source }),
+      }, { path: doc });
+      return output({ ...queued, next_step: 'Feedback queued. An agent picks it up with `html-comments poll`.' });
+    }
     const result = await request(server, '/api/agent/queue');
     result.next_step = result.count
       ? 'Run `html-comments poll` to lease the oldest queued review.'
@@ -300,7 +314,7 @@ async function main() {
     if (!doc || !commentId || rest.length) throw new Error('usage: html-comments resolve <doc> <comment-id>');
     const result = await request(server, `/api/file/comments/${encodeURIComponent(commentId)}`, {
       method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...AUTHOR_HEADERS },
       body: JSON.stringify({ resolved: true }),
     }, { path: doc });
     return output({ comment: result, next_step: 'Thread resolved.' });

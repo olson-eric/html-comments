@@ -69,10 +69,15 @@ test('agent CLI supports the review workflow', async (t) => {
   assert.strictEqual(unqueued.review.lease, undefined);
   assert.match(unqueued.next_step, /nothing to ack/);
 
-  await fetch(`${base}/api/agent/queue?path=review`, { method: 'POST' });
+  const sent = await run('queue', 'review');
+  assert.strictEqual(sent.source, 'cli');
   const queued = await run('queue');
   assert.strictEqual(queued.count, 1);
   assert.strictEqual(queued.jobs[0].status, 'queued');
+  assert.strictEqual(queued.jobs[0].source, 'cli');
+  const queuedEvent = (await run('updates')).events.find((e) => e.kind === 'queued');
+  assert.strictEqual(queuedEvent.author, 'agent');
+  assert.strictEqual(queuedEvent.source, 'cli');
 
   const polled = await run('poll', '--path', 'review', '--timeout', '2', '--lease', '30');
   assert.strictEqual(polled.review.path, 'review');

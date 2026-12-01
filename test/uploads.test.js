@@ -439,7 +439,11 @@ test('change feed', async (t) => {
   const t0 = (await (await fetch(`${base}/api/updates`)).json()).now;
   await sleep(5);
 
-  await fetch(`${base}/api/upload/feed/doc.md`, { method: 'PUT', body: '# Feed\n', headers: { 'X-Test-User': 'eric@corp.com' } });
+  await fetch(`${base}/api/upload/feed/doc.md`, {
+    method: 'PUT',
+    body: '# Feed\n',
+    headers: { 'X-Test-User': 'eric@corp.com', 'X-Upload-Author': 'mallory' },
+  });
   const created = await (await fetch(`${base}/api/file/comments?path=feed/doc`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -456,7 +460,7 @@ test('change feed', async (t) => {
     body: JSON.stringify({ resolved: true }),
   });
   await fetch(`${base}/api/file/comments/${created.id}?path=feed/doc`, { method: 'DELETE' });
-  await fetch(`${base}/api/upload/feed/doc`, { method: 'DELETE' });
+  await fetch(`${base}/api/upload/feed/doc`, { method: 'DELETE', headers: { 'X-Author': 'agent' } });
 
   const { events, now } = await (await fetch(`${base}/api/updates?since=${encodeURIComponent(t0)}`)).json();
   const kinds = events.filter((e) => e.path === 'feed/doc').map((e) => e.kind);
@@ -464,6 +468,8 @@ test('change feed', async (t) => {
   const uploaded = events.find((e) => e.kind === 'uploaded' && e.path === 'feed/doc');
   assert.strictEqual(uploaded.author, 'eric@corp.com');
   assert.strictEqual(uploaded.source, 'upload');
+  // Without a verified identity, the client's named author is recorded instead.
+  assert.strictEqual(events.find((e) => e.kind === 'removed' && e.path === 'feed/doc').author, 'agent');
   assert.strictEqual(uploaded.file, 'feed/doc.md');
   const replied = events.find((e) => e.kind === 'replied');
   assert.strictEqual(replied.commentId, created.id);

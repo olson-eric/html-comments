@@ -189,6 +189,23 @@ function authorFrom(req, bodyAuthor) {
   return (who || 'Anonymous').toString().slice(0, 80);
 }
 
+// The author recorded on a write's change-feed event. A verified identity
+// wins; without one, the client's self-reported name (a body author, else the
+// percent-encoded X-Author header), so an anonymous deployment can still tell
+// a person from an agent. Never used for ownership or permissions.
+function eventAuthor(req, bodyAuthor) {
+  const identity = identityFor(req);
+  if (identity || REQUIRE_IDENTITY) return identity || undefined;
+  let named = typeof bodyAuthor === 'string' ? bodyAuthor : '';
+  if (!named.trim()) {
+    named = String(req.get('X-Author') || '');
+    try {
+      named = decodeURIComponent(named);
+    } catch {}
+  }
+  return named.trim().slice(0, 80) || undefined;
+}
+
 // Normalized to "" (mounted at /) or "/prefix" with a leading slash and no
 // trailing slash, so it can be prepended to absolute paths verbatim.
 const BASE_PATH = (() => {
@@ -1136,6 +1153,13 @@ router.post('/api/agent/queue', (req, res) => {
   const f = resolveFile(req.query.path);
   if (!f) return res.status(404).json({ error: 'not found' });
   if (!requireReadable(req, res, f.rel)) return;
+  const rawSource = (req.body || {}).source;
+  if (rawSource !== undefined && typeof rawSource !== 'string') {
+    return res.status(400).json({ error: 'source must be a string' });
+  }
+  // Who asked, e.g. "viewer", "cli" or a router's own name, so consumers of
+  // the change feed can tell a reviewer's batch from an automated one.
+  const source = (rawSource || '').trim().slice(0, 40) || undefined;
   const comments = activeComments(readComments(f.rel)).filter((comment) => !comment.resolved);
   if (!comments.length) return res.status(400).json({ error: 'no open comments to send' });
   const jobs = readAgentQueue();
@@ -1152,21 +1176,33 @@ router.post('/api/agent/queue', (req, res) => {
       writeAgentQueue(jobs);
       wakeAgentWaiters();
     }
-    return res.json({ id: existing.id, path: existing.path, commentCount: comments.length, deduplicated: true });
+    return res.json({
+      id: existing.id,
+      path: existing.path,
+      commentCount: comments.length,
+      source: existing.source,
+      deduplicated: true,
+    });
   }
   const job = {
     id: newId(),
     createdAt: new Date().toISOString(),
     requestedBy,
+    source,
     path: f.doc,
     file: f.rel,
     comments,
   };
   jobs.push(job);
   writeAgentQueue(jobs);
-  recordEvent('queued', f, { author: job.requestedBy, commentCount: comments.length, jobId: job.id });
+  recordEvent('queued', f, {
+    author: eventAuthor(req),
+    source,
+    commentCount: comments.length,
+    jobId: job.id,
+  });
   wakeAgentWaiters();
-  res.json({ id: job.id, path: job.path, commentCount: comments.length });
+  res.json({ id: job.id, path: job.path, commentCount: comments.length, source });
 });
 
 router.get('/api/file', (req, res) => {
@@ -1403,14 +1439,14 @@ router.patch('/api/file/comments/:cid', (req, res) => {
   if (comment.resolved !== wasResolved) {
     recordEvent(comment.resolved ? 'resolved' : 'unresolved', f, {
       commentId: comment.id,
-      author: identityFor(req) || undefined,
+      author: eventAuthor(req),
     });
   }
   if (reattached) {
-    recordEvent('reattached', f, { commentId: comment.id, author: identityFor(req) || undefined });
+    recordEvent('reattached', f, { commentId: comment.id, author: eventAuthor(req) });
   }
   if (restoring) {
-    recordEvent('restored', f, { commentId: comment.id, author: identityFor(req) || undefined });
+    recordEvent('restored', f, { commentId: comment.id, author: eventAuthor(req) });
   }
   res.json(comment);
 });
@@ -1426,7 +1462,7 @@ router.delete('/api/file/comments/:cid', (req, res) => {
   const deletedBy = identityFor(req);
   if (deletedBy) removed.deletedBy = deletedBy;
   writeComments(f.rel, data);
-  recordEvent('deleted', f, { commentId: removed.id, author: deletedBy || undefined });
+  recordEvent('deleted', f, { commentId: removed.id, author: eventAuthor(req) });
   res.json({ ok: true, comment: removed });
 });
 
@@ -1718,7 +1754,7 @@ router.delete(/^\/api\/upload\/(.+)$/, requireUploads, (req, res) => {
   if (!requireMutable(req, res, f.rel)) return;
   fs.unlinkSync(f.abs);
   audit(req, 'delete', f.rel);
-  recordEvent('removed', f, { author: identityFor(req) || undefined });
+  recordEvent('removed', f, { author: eventAuthor(req) });
   res.json({ ok: true, path: f.doc, file: f.rel });
 });
 
@@ -1774,7 +1810,7 @@ router.post('/api/move', requireUploads, (req, res) => {
   if (typeof from !== 'string' || typeof to !== 'string' || !from || !to) {
     return res.status(400).json({ error: 'from and to required' });
   }
-  const who = identityFor(req) || undefined;
+  const who = eventAuthor(req);
   const archived = readArchived();
   const perms = readPerms();
 
@@ -1848,7 +1884,7 @@ router.post('/api/archive', requireUploads, (req, res) => {
   else archived.delete(f.rel);
   writeArchived(archived);
   audit(req, flag ? 'archive' : 'unarchive', f.rel);
-  recordEvent(flag ? 'archived' : 'unarchived', f, { author: identityFor(req) || undefined });
+  recordEvent(flag ? 'archived' : 'unarchived', f, { author: eventAuthor(req) });
   res.json({ path: f.doc, file: f.rel, archived: flag });
 });
 

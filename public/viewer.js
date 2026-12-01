@@ -66,6 +66,14 @@ nameForm.addEventListener('submit', (e) => {
 });
 nameInput.addEventListener('input', () => nameInput.setCustomValidity(''));
 
+// Names the reviewer on writes whose body has no author field, so their
+// change-feed events carry it on deployments without an identity header.
+// Percent-encoded because header values must be Latin-1.
+function authorHeaders() {
+  const name = authorInput.value.trim();
+  return name ? { 'X-Author': encodeURIComponent(name) } : {};
+}
+
 // When the deployment trusts an auth proxy's identity header, the server
 // stamps authorship itself; show the signed-in name and lock the field.
 // Sharing controls only make sense with a verified identity, so the Share
@@ -945,7 +953,11 @@ async function dispatchToAgent() {
   let queued = false;
   let error = 'Failed to queue';
   try {
-    const res = await fetch(`api/agent/queue${apiQS}`, { method: 'POST' });
+    const res = await fetch(`api/agent/queue${apiQS}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...authorHeaders() },
+      body: JSON.stringify({ source: 'viewer' }),
+    });
     const data = await res.json().catch(() => ({}));
     if (res.ok) queued = true;
     else error = data.error || error;
@@ -2239,7 +2251,7 @@ document.getElementById('start-comment').addEventListener('click', async () => {
 async function reattachComment(commentId, anchor) {
   const res = await fetch(`api/file/comments/${commentId}${apiQS}`, {
     method: 'PATCH',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', ...authorHeaders() },
     body: JSON.stringify({ anchor }),
   });
   if (!res.ok) {
@@ -2327,7 +2339,7 @@ async function addReply(commentId, text) {
 async function setResolved(commentId, resolved) {
   const res = await fetch(`api/file/comments/${commentId}${apiQS}`, {
     method: 'PATCH',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', ...authorHeaders() },
     body: JSON.stringify({ resolved }),
   });
   if (!res.ok) return;
@@ -2339,7 +2351,10 @@ async function setResolved(commentId, resolved) {
 }
 
 async function deleteComment(commentId) {
-  const res = await fetch(`api/file/comments/${commentId}${apiQS}`, { method: 'DELETE' });
+  const res = await fetch(`api/file/comments/${commentId}${apiQS}`, {
+    method: 'DELETE',
+    headers: authorHeaders(),
+  });
   if (!res.ok) {
     flash('Failed to delete comment');
     return;
@@ -2359,7 +2374,7 @@ async function deleteComment(commentId) {
 async function restoreComment(commentId) {
   const res = await fetch(`api/file/comments/${commentId}${apiQS}`, {
     method: 'PATCH',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', ...authorHeaders() },
     body: JSON.stringify({ deleted: false }),
   });
   if (!res.ok) {

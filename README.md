@@ -121,8 +121,10 @@ Comments are stored in `<html-dir>/.html-comments/<sha1-of-relpath>.json`, separ
 The `html-comments` executable wraps the JSON API in task-oriented commands. Set
 `HTML_COMMENTS_URL` when the server is not at `http://localhost:4747`; set
 `HTML_COMMENTS_TOKEN` to send a bearer token through an authenticating proxy.
-Replies use `agent` as their author unless `HTML_COMMENTS_AUTHOR` is set or a
-verified proxy identity overrides it.
+Replies, and the events written by `publish`, `resolve`, and `queue <doc>`, use
+`agent` as their author unless `HTML_COMMENTS_AUTHOR` is set or a verified proxy
+identity overrides it. `queue <doc> [--source name]` queues a document's open
+comments and records `cli` (or the given name) as the batch's source.
 Running it with no arguments shows the live review inbox and a suggested next
 command rather than generic help.
 
@@ -131,6 +133,7 @@ html-comments                                      # live dashboard
 html-comments list --status open
 html-comments show docs/spec --content
 html-comments queue                                # non-destructive inspection
+html-comments queue docs/spec --source router      # queue a page's open comments
 html-comments poll --path docs/spec --lease 300    # lease this document, or get its open comments
 html-comments reply docs/spec <cid> "Applied" --resolve
 printf 'Applied the requested changes\n' | html-comments reply docs/spec <cid> --stdin --resolve
@@ -176,7 +179,7 @@ Files are identified by their extension-free doc path relative to the served roo
 | `GET` | `/api/tree` | Recursive tree of supported files, each with `path` (doc path), `file` (real filename), `kind` (`html`/`markdown`/`json`/`pdf`/`image`) and comment counts |
 | `GET` | `/api/documents?status=open\|resolved\|uncommented\|all&limit=50` | Flat, bounded agent inbox with total count; defaults to documents with open comments |
 | `GET` | `/api/agent/home` | Compact dashboard with document, open-review, and queued-review counts |
-| `GET` | `/api/updates?since=<ISO>` | Recent activity across all files, oldest first: `{ now, events: [{ at, kind, path, file, commentId?, author? }] }`. Comment/review kinds include `created`, `replied`, `resolved`, `unresolved`, `deleted`, `restored`, `reattached`, and `queued`; republishing can add `anchors_rewritten` / `anchors_orphaned` events with counts. `uploaded` events carry `source` (`editor`, `cli`, `upload`, or `restore`), the writer's `author` when known, and `previousVersion` when content was replaced. File kinds include `uploaded`, `removed`, `moved`, `archived`, `unarchived`, and `shared`. Omit `since` for everything retained (the log is capped at the most recent ~500 events). |
+| `GET` | `/api/updates?since=<ISO>` | Recent activity across all files, oldest first: `{ now, events: [{ at, kind, path, file, commentId?, author?, source? }] }`. `author` is the verified identity when there is one; otherwise the name the client supplied (a body `author`, `X-Upload-Author` on uploads, or the percent-encoded `X-Author` header on other writes), so anonymous deployments can still tell a person from an agent. `queued` events carry `source` (`viewer`, `cli`, or the caller's name) and `jobId`. Comment/review kinds include `created`, `replied`, `resolved`, `unresolved`, `deleted`, `restored`, `reattached`, and `queued`; republishing can add `anchors_rewritten` / `anchors_orphaned` events with counts. `uploaded` events carry `source` (`editor`, `cli`, `upload`, or `restore`), the writer's `author` when known, and `previousVersion` when content was replaced. File kinds include `uploaded`, `removed`, `moved`, `archived`, `unarchived`, and `shared`. Omit `since` for everything retained (the log is capped at the most recent ~500 events). |
 | `GET` | `/api/file?path=...` | File metadata (incl. `kind`) + active comments (soft-deleted comments are excluded) |
 | `GET` | `/api/file/html?path=...` | The raw HTML; for markdown and JSON/JSONL, the rendered HTML that text anchors index into |
 | `GET` | `/raw/<file>` | The file as-is, by real filename (use this for markdown/JSON source, image bytes, or sibling assets) |
@@ -235,7 +238,7 @@ returned job and lease IDs. An expired lease makes the same job pollable again.
 | --- | --- | --- |
 | `GET` | `/api/agent/queue` | Non-destructively list accessible queued and leased review batches. |
 | `GET` | `/api/agent/poll?path=docs/spec&timeout=25&lease=300` | Wait up to 30 seconds for and lease a review batch. With `path`, only that document is eligible; otherwise the oldest accessible batch is leased. Leases may be 1–3600 seconds. When `path` has nothing queued, its open comments return at once as `{ job: null, review: { path, file, comments }, prompt }`, with no lease to ack; if another agent holds a lease on that document, the poll waits instead. |
-| `POST` | `/api/agent/queue?path=...` | Bundle all open comments on a document and wake a waiting agent. Repeated sends for the same document/recipient are coalesced. Resolving or deleting a comment removes it from queued batches, and a batch with no comments left is dropped. |
+| `POST` | `/api/agent/queue?path=...` | Bundle all open comments on a document and wake a waiting agent. Optional body `{ source }` (e.g. `"viewer"`, `"cli"`, or your router's name, up to 40 characters) is stored on the job and its `queued` event and returned as `source`. Repeated sends for the same document/recipient are coalesced and report the original batch's `source` with `deduplicated: true`. Resolving or deleting a comment removes it from queued batches, and a batch with no comments left is dropped. |
 | `POST` | `/api/agent/jobs/:jobId/ack` | With `{ leaseId }`, acknowledge and remove a completed leased batch. A batch already dropped because all its comments were resolved acknowledges with `alreadyRemoved: true`. |
 | `GET` | `/api/agent/status?path=...` | Report queued batches and whether an agent is currently waiting. |
 

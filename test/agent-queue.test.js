@@ -226,6 +226,66 @@ test('review batches wake agents and remain durable until polled', async (t) => 
     assert.strictEqual((await fetch(`${base}/api/agent/poll?timeout=1`)).status, 204);
   });
 
+  await t.test('a batch records its source, and anonymous events carry the named author', async () => {
+    const since = new Date().toISOString();
+    const comments = await (await fetch(`${base}/api/file/comments?path=review`)).json();
+    const target = comments.comments[0];
+    // Header values must be Latin-1, so clients percent-encode the name.
+    const reviewer = { 'X-Author': encodeURIComponent('Zoë 李') };
+    await fetch(`${base}/api/file/comments/${target.id}?path=review`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', ...reviewer },
+      body: JSON.stringify({ resolved: true }),
+    });
+    await fetch(`${base}/api/file/comments/${target.id}?path=review`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', ...reviewer },
+      body: JSON.stringify({ resolved: false }),
+    });
+
+    const bad = await fetch(`${base}/api/agent/queue?path=review`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ source: 7 }),
+    });
+    assert.strictEqual(bad.status, 400);
+
+    const queued = await fetch(`${base}/api/agent/queue?path=review`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Author': 'review-router' },
+      body: JSON.stringify({ source: ' router ' }),
+    });
+    const job = await queued.json();
+    assert.strictEqual(job.source, 'router');
+    // A repeat send from elsewhere joins the existing batch and reports who queued it.
+    const repeat = await (await fetch(`${base}/api/agent/queue?path=review`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ source: 'viewer' }),
+    })).json();
+    assert.strictEqual(repeat.deduplicated, true);
+    assert.strictEqual(repeat.source, 'router');
+
+    const listed = await (await fetch(`${base}/api/agent/queue`)).json();
+    assert.strictEqual(listed.jobs.find((j) => j.id === job.id).source, 'router');
+
+    const { events } = await (await fetch(`${base}/api/updates?since=${encodeURIComponent(since)}`)).json();
+    const byKind = (kind) => events.filter((e) => e.kind === kind);
+    assert.deepStrictEqual(byKind('resolved').map((e) => e.author), ['Zoë 李']);
+    assert.deepStrictEqual(byKind('unresolved').map((e) => e.author), ['Zoë 李']);
+    assert.deepStrictEqual(
+      byKind('queued').map(({ author, source, jobId }) => ({ author, source, jobId })),
+      [{ author: 'review-router', source: 'router', jobId: job.id }]
+    );
+
+    const leased = await (await fetch(`${base}/api/agent/poll?path=review&timeout=1&lease=10`)).json();
+    await fetch(`${base}/api/agent/jobs/${leased.job.id}/ack`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ leaseId: leased.job.lease.id }),
+    });
+  });
+
   await t.test('poll timeout returns no content', async () => {
     const res = await fetch(`${base}/api/agent/poll?timeout=1`);
     assert.strictEqual(res.status, 204);
