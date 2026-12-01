@@ -22,6 +22,7 @@ Environment:
   BASE_PATH             Path prefix to mount the app under, e.g. /reviews (default: none)
   UPLOADS_ENABLED       Set to 1 to enable the upload/delete API (default: off, read-only)
   UPLOAD_MAX_BYTES      Max upload size in bytes (default: 20971520 = 20MB)
+  VERSIONS_KEEP         Previous versions kept per file when an upload replaces it (default: 20)
   TRUST_IDENTITY_HEADER Header carrying a verified identity from your auth proxy,
                         e.g. X-Forwarded-Email (default: unset, never trusted)
   REQUIRE_IDENTITY      Set to 1 to reject (401) every request without one valid
@@ -56,6 +57,10 @@ const UPLOADS_ENABLED = /^(1|true|yes)$/i.test(String(process.env.UPLOADS_ENABLE
 const UPLOAD_MAX_BYTES = (() => {
   const n = parseInt(process.env.UPLOAD_MAX_BYTES, 10);
   return Number.isFinite(n) && n > 0 ? n : 20 * 1024 * 1024;
+})();
+const VERSIONS_KEEP = (() => {
+  const n = parseInt(process.env.VERSIONS_KEEP, 10);
+  return Number.isFinite(n) && n >= 0 ? n : 20;
 })();
 
 // Name of a request header carrying a verified identity (e.g.
@@ -340,8 +345,30 @@ function resolveUploadTarget(relPath) {
 
 function writeFileAtomic(file, buf) {
   const tmp = path.join(path.dirname(file), `.${path.basename(file)}.${process.pid}.tmp`);
-  fs.writeFileSync(tmp, buf);
-  fs.renameSync(tmp, file);
+  try {
+    fs.writeFileSync(tmp, buf);
+    fs.renameSync(tmp, file);
+  } catch (err) {
+    fs.rmSync(tmp, { force: true });
+    throw err;
+  }
+}
+
+// A filesystem error from a write becomes a JSON answer naming the path and
+// the problem, so a client can fix permissions or pick another folder instead
+// of reading Express's HTML error page. Anything else is a real bug.
+const FS_WRITE_ERRORS = {
+  EACCES: 'permission denied: the server process cannot write to this folder',
+  EPERM: 'operation not permitted: the server process cannot write to this folder',
+  EROFS: 'read-only file system: the content directory is mounted read-only',
+  ENOSPC: 'no space left on device',
+  EDQUOT: 'disk quota exceeded',
+};
+
+function sendWriteError(res, err, rel) {
+  const reason = FS_WRITE_ERRORS[err && err.code];
+  if (!reason) throw err;
+  res.status(500).json({ error: `cannot write ${rel}: ${reason} (${err.code})`, code: err.code, path: rel });
 }
 
 function buildTree(absDir, relDir = '', archived = readArchived(), perms = readPerms(), identity = null) {
@@ -446,6 +473,35 @@ function writeJsonAtomic(file, value) {
 
 function writeComments(relPath, data) {
   writeJsonAtomic(commentsFile(relPath), { ...data, path: relPath });
+}
+
+// Previous versions live beside the comment stores, one directory per file
+// (keyed like comments, by real relative path), so any overwrite, forced or
+// not, can be listed and restored. index.json also records the last write the
+// server made (when, by whom, and from where), which the publish conflict
+// check and its error message use.
+function versionsDir(relPath) {
+  const hash = crypto.createHash('sha1').update(relPath).digest('hex');
+  return path.join(COMMENTS_DIR, 'versions', hash);
+}
+
+function readVersionIndex(relPath) {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(versionsDir(relPath), 'index.json'), 'utf8'));
+  } catch {
+    return { path: relPath, lastWrite: null, versions: [] };
+  }
+}
+
+function writeVersionIndex(relPath, index) {
+  fs.mkdirSync(versionsDir(relPath), { recursive: true });
+  writeJsonAtomic(path.join(versionsDir(relPath), 'index.json'), { ...index, path: relPath });
+}
+
+// The recorded last write describes the file only while its mtime still
+// matches; otherwise something outside the server changed it since.
+function knownLastWrite(index, modifiedAt) {
+  return index.lastWrite && index.lastWrite.modifiedAt === modifiedAt ? index.lastWrite : null;
 }
 
 const HTML_ENTITIES = {
@@ -1197,6 +1253,13 @@ router.post('/api/file/comments', (req, res) => {
   res.json(comment);
 });
 
+// resolvedBy decides whether a later reply reopens the thread.
+function markResolved(comment, resolved, by = null) {
+  comment.resolved = resolved;
+  if (resolved && by) comment.resolvedBy = by;
+  else delete comment.resolvedBy;
+}
+
 router.post('/api/file/comments/:cid/replies', (req, res) => {
   const f = resolveFile(req.query.path);
   if (!f) return res.status(404).json({ error: 'not found' });
@@ -1214,10 +1277,17 @@ router.post('/api/file/comments/:cid/replies', (req, res) => {
   };
   comment.replies.push(reply);
   const wasResolved = comment.resolved;
-  comment.resolved = false;
+  // A follow-up from whoever resolved the thread (an agent noting one more
+  // change) leaves it resolved; anyone else's reply reopens it. `reopen`
+  // overrides either way. Threads resolved before resolvedBy was recorded
+  // keep the old behavior: any reply reopens them.
+  const reopen = typeof req.body.reopen === 'boolean'
+    ? req.body.reopen
+    : !comment.resolvedBy || comment.resolvedBy !== reply.author;
+  if (reopen) markResolved(comment, false);
   writeComments(f.rel, data);
   recordEvent('replied', f, { commentId: comment.id, author: reply.author });
-  if (wasResolved) recordEvent('unresolved', f, { commentId: comment.id, author: reply.author });
+  if (wasResolved && reopen) recordEvent('unresolved', f, { commentId: comment.id, author: reply.author });
   res.json(reply);
 });
 
@@ -1241,7 +1311,7 @@ router.post('/api/file/comments/:cid/complete', (req, res) => {
   };
   comment.replies.push(reply);
   const wasResolved = comment.resolved;
-  comment.resolved = true;
+  if (!wasResolved) markResolved(comment, true, reply.author);
   writeComments(f.rel, data);
   recordEvent('replied', f, { commentId: comment.id, author: reply.author });
   if (!wasResolved) recordEvent('resolved', f, { commentId: comment.id, author: reply.author });
@@ -1277,7 +1347,9 @@ router.patch('/api/file/comments/:cid', (req, res) => {
   const restoring = req.body.deleted === false && !!comment.deletedAt;
   if (comment.deletedAt && !restoring) return res.status(404).json({ error: 'comment not found' });
   const wasResolved = comment.resolved;
-  if (typeof req.body.resolved === 'boolean') comment.resolved = req.body.resolved;
+  if (typeof req.body.resolved === 'boolean' && req.body.resolved !== wasResolved) {
+    markResolved(comment, req.body.resolved, identityFor(req));
+  }
   if (typeof req.body.text === 'string') comment.text = req.body.text;
   let reattached = false;
   if (restoring) {
@@ -1412,53 +1484,194 @@ router.put(
     if (!requireMutable(req, res, target.rel)) return;
     const body = Buffer.isBuffer(req.body) ? req.body : Buffer.from(req.body || '');
     if (!body.length) return res.status(400).json({ error: 'empty body' });
-    const updated = fs.existsSync(target.abs);
-    const expectedModifiedAt = String(req.get('X-Document-Modified-At') || '').trim();
-    if (expectedModifiedAt && updated) {
+    const source = uploadSource(req);
+    if (fs.existsSync(target.abs)) {
       const currentModifiedAt = fs.statSync(target.abs).mtime.toISOString();
-      if (expectedModifiedAt !== currentModifiedAt) {
+      const lastWrite = knownLastWrite(readVersionIndex(target.rel), currentModifiedAt);
+      const expectedModifiedAt = String(req.get('X-Document-Modified-At') || '').trim();
+      const force = /^(1|true|yes)$/i.test(String(req.get('X-Upload-Force') || ''));
+      // A CLI publisher with no record of this path (a fresh machine, or its
+      // first publish over an existing page) must not replace an in-viewer edit.
+      const unseenEdit = !expectedModifiedAt && !force && source === 'cli' && lastWrite?.source === 'editor';
+      if ((expectedModifiedAt && expectedModifiedAt !== currentModifiedAt) || unseenEdit) {
         return res.status(409).json({
-          error: 'document changed since editing began',
+          error: unseenEdit ? 'document was edited in the viewer since this publisher last wrote it' : 'document changed since editing began',
+          path: docPathFor(target.rel),
+          file: target.rel,
           modifiedAt: currentModifiedAt,
+          lastWrite,
+          rawUrl: `${BASE_PATH}/raw/${encodePath(target.rel)}`,
         });
       }
     }
-    fs.mkdirSync(path.dirname(target.abs), { recursive: true });
-    writeFileAtomic(target.abs, body);
-    const published = resolveFile(target.rel);
-    const anchorOutcomes = published ? reanchorComments(published) : { rewritten: 0, orphaned: 0, fuzzy: 0 };
-    // First identified upload of a path claims ownership at the configured
-    // default visibility; an existing entry is never re-stamped.
-    const identity = identityFor(req);
-    let visibility = 'everyone';
-    {
-      const perms = readPerms();
-      if (identity && !perms[target.rel]) {
-        perms[target.rel] = { owner: identity, visibility: DEFAULT_VISIBILITY };
-        writePerms(perms);
-      }
-      if (perms[target.rel]) visibility = perms[target.rel].visibility;
-    }
-    audit(req, updated ? 'update' : 'upload', `${target.rel} ${body.length}b`);
-    const doc = docPathFor(target.rel);
-    recordEvent('uploaded', { doc, rel: target.rel }, {
-      author: identity || undefined,
-      bytes: body.length,
-      updated,
-    });
-    if (anchorOutcomes.rewritten) {
-      recordEvent('anchors_rewritten', { doc, rel: target.rel }, {
-        count: anchorOutcomes.rewritten,
-        fuzzy: anchorOutcomes.fuzzy,
-      });
-    }
-    if (anchorOutcomes.orphaned) {
-      recordEvent('anchors_orphaned', { doc, rel: target.rel }, { count: anchorOutcomes.orphaned });
-    }
-    const modifiedAt = fs.statSync(target.abs).mtime.toISOString();
-    res.json({ path: doc, file: target.rel, bytes: body.length, updated, visibility, modifiedAt });
+    const result = publishFile(req, res, target, body, source);
+    if (result) res.json(result);
   }
 );
+
+const UPLOAD_SOURCES = new Set(['editor', 'cli', 'upload']);
+
+// Where a write came from, as the client declares it: the viewer's editor,
+// the CLI, or anything else (the Upload button, curl). Not a security
+// boundary, only a label for the change feed and conflict messages.
+function uploadSource(req) {
+  const value = String(req.get('X-Upload-Source') || '').trim().toLowerCase();
+  return UPLOAD_SOURCES.has(value) ? value : 'upload';
+}
+
+// Like authorFrom: a verified identity wins; otherwise the client's own name
+// (URI-encoded, since header values are Latin-1 only), so anonymous
+// deployments can still tell who overwrote what.
+function uploadAuthor(req) {
+  const identity = identityFor(req);
+  if (identity || REQUIRE_IDENTITY) return identity || null;
+  let claimed = '';
+  try {
+    claimed = decodeURIComponent(String(req.get('X-Upload-Author') || ''));
+  } catch {}
+  return claimed.trim().slice(0, 80) || null;
+}
+
+// Write body to target, first copying any file it replaces into the version
+// store. Shared by uploads and version restores. Sends the error and returns
+// null when a write fails.
+function publishFile(req, res, target, body, source) {
+  const updated = fs.existsSync(target.abs);
+  const author = uploadAuthor(req);
+  const index = readVersionIndex(target.rel);
+  let version = null;
+  if (updated && VERSIONS_KEEP) {
+    try {
+      const stat = fs.statSync(target.abs);
+      const modifiedAt = stat.mtime.toISOString();
+      const prior = knownLastWrite(index, modifiedAt);
+      const id = newId();
+      version = {
+        id,
+        file: id + path.extname(target.rel),
+        modifiedAt,
+        bytes: stat.size,
+        source: prior?.source || null,
+        author: prior?.author || null,
+        replacedAt: new Date().toISOString(),
+        replacedBy: { source, author },
+      };
+      fs.mkdirSync(versionsDir(target.rel), { recursive: true });
+      fs.copyFileSync(target.abs, path.join(versionsDir(target.rel), version.file));
+    } catch (err) {
+      sendWriteError(res, err, `the version history of ${target.rel} (in the comments directory)`);
+      return null;
+    }
+  }
+  try {
+    fs.mkdirSync(path.dirname(target.abs), { recursive: true });
+    writeFileAtomic(target.abs, body);
+  } catch (err) {
+    if (version) fs.rmSync(path.join(versionsDir(target.rel), version.file), { force: true });
+    sendWriteError(res, err, target.rel);
+    return null;
+  }
+  const modifiedAt = fs.statSync(target.abs).mtime.toISOString();
+  if (version) index.versions.push(version);
+  // Oldest first; trimmed only after the new content is safely written.
+  for (const old of index.versions.splice(0, Math.max(0, index.versions.length - VERSIONS_KEEP))) {
+    fs.rmSync(path.join(versionsDir(target.rel), old.file), { force: true });
+  }
+  index.lastWrite = { at: new Date().toISOString(), modifiedAt, source, author };
+  try {
+    writeVersionIndex(target.rel, index);
+  } catch (e) {
+    if (LOG_COUNTS) countError('version_index_write');
+    else console.error(`[versions] failed to record ${target.rel}: ${e.message}`);
+  }
+  const published = resolveFile(target.rel);
+  const anchorOutcomes = published ? reanchorComments(published) : { rewritten: 0, orphaned: 0, fuzzy: 0 };
+  // First identified upload of a path claims ownership at the configured
+  // default visibility; an existing entry is never re-stamped.
+  const identity = identityFor(req);
+  let visibility = 'everyone';
+  {
+    const perms = readPerms();
+    if (identity && !perms[target.rel]) {
+      perms[target.rel] = { owner: identity, visibility: DEFAULT_VISIBILITY };
+      writePerms(perms);
+    }
+    if (perms[target.rel]) visibility = perms[target.rel].visibility;
+  }
+  audit(req, updated ? 'update' : 'upload', `${target.rel} ${body.length}b source=${source}`);
+  const doc = docPathFor(target.rel);
+  recordEvent('uploaded', { doc, rel: target.rel }, {
+    author: author || undefined,
+    source,
+    bytes: body.length,
+    updated,
+    previousVersion: version ? version.id : undefined,
+  });
+  if (anchorOutcomes.rewritten) {
+    recordEvent('anchors_rewritten', { doc, rel: target.rel }, {
+      count: anchorOutcomes.rewritten,
+      fuzzy: anchorOutcomes.fuzzy,
+    });
+  }
+  if (anchorOutcomes.orphaned) {
+    recordEvent('anchors_orphaned', { doc, rel: target.rel }, { count: anchorOutcomes.orphaned });
+  }
+  return {
+    path: doc,
+    file: target.rel,
+    bytes: body.length,
+    updated,
+    visibility,
+    modifiedAt,
+    source,
+    previousVersion: version ? version.id : null,
+  };
+}
+
+// Versions a file's uploads replaced, newest first, with the last recorded
+// write. Readable by anyone who can read the document.
+router.get('/api/file/versions', (req, res) => {
+  const f = resolveFile(req.query.path);
+  if (!f) return res.status(404).json({ error: 'not found' });
+  if (!requireReadable(req, res, f.rel)) return;
+  const index = readVersionIndex(f.rel);
+  const modifiedAt = fs.statSync(f.abs).mtime.toISOString();
+  res.json({
+    path: f.doc,
+    file: f.rel,
+    modifiedAt,
+    lastWrite: knownLastWrite(index, modifiedAt),
+    versions: [...index.versions].reverse().map(({ file, ...version }) => version),
+  });
+});
+
+function findVersion(f, id) {
+  const version = readVersionIndex(f.rel).versions.find((v) => v.id === id);
+  if (!version) return null;
+  const abs = path.join(versionsDir(f.rel), version.file);
+  return fs.existsSync(abs) ? { ...version, abs } : null;
+}
+
+router.get('/api/file/versions/:vid/raw', (req, res) => {
+  const f = resolveFile(req.query.path);
+  if (!f) return res.status(404).json({ error: 'not found' });
+  if (!requireReadable(req, res, f.rel)) return;
+  const version = findVersion(f, req.params.vid);
+  if (!version) return res.status(404).json({ error: 'version not found' });
+  res.type(path.extname(f.rel)).send(fs.readFileSync(version.abs));
+});
+
+// Restoring is itself an upload: the current content becomes a version too,
+// so a restore can be undone the same way.
+router.post('/api/file/versions/:vid/restore', requireUploads, (req, res) => {
+  const f = resolveFile(req.query.path);
+  if (!f) return res.status(404).json({ error: 'not found' });
+  if (!requireMutable(req, res, f.rel)) return;
+  const version = findVersion(f, req.params.vid);
+  if (!version) return res.status(404).json({ error: 'version not found' });
+  const result = publishFile(req, res, f, fs.readFileSync(version.abs), 'restore');
+  if (result) res.json({ ...result, restored: version.id });
+});
 
 // Deleting a file keeps its comment store: re-uploading the same path
 // restores the threads.

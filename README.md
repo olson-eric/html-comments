@@ -136,8 +136,23 @@ html-comments reply docs/spec <cid> "Applied" --resolve
 printf 'Applied the requested changes\n' | html-comments reply docs/spec <cid> --stdin --resolve
 html-comments ack <job-id> <lease-id>               # remove completed job
 html-comments publish spec.html --to docs/spec.html
+html-comments fetch docs/spec --out spec.html       # live copy to merge into
+html-comments versions docs/spec                   # previous versions
+html-comments restore docs/spec <version-id>
 html-comments updates --since <ISO-time>
 ```
+
+`publish` is conflict-safe. It remembers the `modifiedAt` of each file it
+last wrote or fetched (in `~/.config/html-comments/publish-state.json`, or
+`HTML_COMMENTS_STATE`) and refuses to overwrite the file if it has changed
+since. A publisher with no record of a path is also refused when the last write
+was an in-viewer edit. The `PUBLISH_CONFLICT` error says when the file changed,
+whether it was an in-viewer edit, and by whom. Run `fetch` to download the live
+version, merge your changes into it, and publish again. `--force` overwrites
+anyway, and the replaced content is still kept as a version.
+
+A `reply` from the CLI leaves a resolved thread resolved. Pass `--reopen` to
+reopen it.
 
 Commands write structured JSON to stdout. Long-poll status is written only to
 stderr, so stdout remains safe to pipe into `jq`. `poll` waits at most 60
@@ -161,7 +176,7 @@ Files are identified by their extension-free doc path relative to the served roo
 | `GET` | `/api/tree` | Recursive tree of supported files, each with `path` (doc path), `file` (real filename), `kind` (`html`/`markdown`/`json`/`pdf`/`image`) and comment counts |
 | `GET` | `/api/documents?status=open\|resolved\|uncommented\|all&limit=50` | Flat, bounded agent inbox with total count; defaults to documents with open comments |
 | `GET` | `/api/agent/home` | Compact dashboard with document, open-review, and queued-review counts |
-| `GET` | `/api/updates?since=<ISO>` | Recent activity across all files, oldest first: `{ now, events: [{ at, kind, path, file, commentId?, author? }] }`. Comment/review kinds include `created`, `replied`, `resolved`, `unresolved`, `deleted`, `restored`, `reattached`, and `queued`; republishing can add `anchors_rewritten` / `anchors_orphaned` events with counts. File kinds include `uploaded`, `removed`, `moved`, `archived`, `unarchived`, and `shared`. Omit `since` for everything retained (the log is capped at the most recent ~500 events). |
+| `GET` | `/api/updates?since=<ISO>` | Recent activity across all files, oldest first: `{ now, events: [{ at, kind, path, file, commentId?, author? }] }`. Comment/review kinds include `created`, `replied`, `resolved`, `unresolved`, `deleted`, `restored`, `reattached`, and `queued`; republishing can add `anchors_rewritten` / `anchors_orphaned` events with counts. `uploaded` events carry `source` (`editor`, `cli`, `upload`, or `restore`), the writer's `author` when known, and `previousVersion` when content was replaced. File kinds include `uploaded`, `removed`, `moved`, `archived`, `unarchived`, and `shared`. Omit `since` for everything retained (the log is capped at the most recent ~500 events). |
 | `GET` | `/api/file?path=...` | File metadata (incl. `kind`) + active comments (soft-deleted comments are excluded) |
 | `GET` | `/api/file/html?path=...` | The raw HTML; for markdown and JSON/JSONL, the rendered HTML that text anchors index into |
 | `GET` | `/raw/<file>` | The file as-is, by real filename (use this for markdown/JSON source, image bytes, or sibling assets) |
@@ -182,7 +197,7 @@ Documents restricted via sharing return 404 on every route (tree, file, comments
 | --- | --- | --- | --- |
 | `GET` | `/api/file/comments?path=...&status=open\|resolved\|all\|deleted` | — | List comments. `all` still excludes soft-deleted threads; use `deleted` for the trash view. |
 | `POST` | `/api/file/comments?path=...` | `{ anchor, text, author? }` — anchor is `{ startIdx, length, quote?, contextBefore?, contextAfter? }` for text or `{ x, y, w, h, pageNumber?, pageWidth?, pageHeight?, imageWidth?, imageHeight?, imageSrc?, imageIndex?, imageOccurrence? }` for PDF/image regions; `pageNumber` is required for PDFs | Create a comment |
-| `POST` | `/api/file/comments/:cid/replies?path=...` | `{ text, author? }` | Reply on a thread |
+| `POST` | `/api/file/comments/:cid/replies?path=...` | `{ text, author?, reopen? }` | Reply on a thread. A reply on a resolved thread reopens it unless its author is the one who resolved it (`resolvedBy`). `reopen: true\|false` overrides that rule. |
 | `POST` | `/api/file/comments/:cid/complete?path=...` | `{ text, author? }` | Atomically reply and resolve—the normal agent completion action |
 | `PATCH` | `/api/file/comments/:cid?path=...` | `{ resolved?: boolean, text?: string, anchor?: object, deleted?: false }` | Resolve/edit, manually re-attach with a replacement anchor, or restore a soft-deleted thread with `{ "deleted": false }` |
 | `DELETE` | `/api/file/comments/:cid?path=...` | — | Soft-delete. The thread is removed from normal and agent views but retained with `deletedAt` for restoration. |
@@ -235,8 +250,11 @@ Off by default. Set `UPLOADS_ENABLED=1` to allow publishing and deleting files o
 
 | Method | Path | Description |
 | --- | --- | --- |
-| `PUT` | `/api/upload/<path>` | Write the raw request body to `<path>` (a real filename with extension, e.g. `docs/spec.html`). Parent directories are created. Overwriting is the update flow — the doc path, shared links, and comment threads all stay put. Send `X-Document-Modified-At` with the `modifiedAt` value from `/api/file` for conflict-safe edits; a newer file returns `409`. Responds `{ path, file, bytes, updated, visibility, modifiedAt }` — an identified first upload of a path claims ownership at `DEFAULT_VISIBILITY`, so check `visibility` to know whether the page needs sharing before its link works for others. |
+| `PUT` | `/api/upload/<path>` | Write the raw request body to `<path>` (a real filename with extension, e.g. `docs/spec.html`). Parent directories are created. Overwriting is the update flow — the doc path, shared links, and comment threads all stay put. Send `X-Document-Modified-At` with the `modifiedAt` value from `/api/file` for conflict-safe edits; a newer file returns `409` with `{ error, path, file, modifiedAt, lastWrite, rawUrl }`. `X-Upload-Source: editor\|cli` labels the write (default `upload`), and `X-Upload-Author` (URI-encoded) names the writer when no verified identity is present. A `cli` upload without `X-Document-Modified-At` is refused if the last write was an in-viewer edit, unless it sends `X-Upload-Force: 1`. The file being replaced is kept as a previous version. Responds `{ path, file, bytes, updated, visibility, modifiedAt, source, previousVersion }` — an identified first upload of a path claims ownership at `DEFAULT_VISIBILITY`, so check `visibility` to know whether the page needs sharing before its link works for others. |
 | `DELETE` | `/api/upload/<path>` | Delete a file (doc path or real filename). The comment store is kept, so re-uploading the same path restores its threads. |
+| `GET` | `/api/file/versions?path=...` | Previous versions, newest first: `{ path, file, modifiedAt, lastWrite, versions: [{ id, modifiedAt, bytes, source, author, replacedAt, replacedBy }] }`. Up to `VERSIONS_KEEP` (default 20) are kept per file under `<comments-dir>/versions/`. |
+| `GET` | `/api/file/versions/<id>/raw?path=...` | The content of one previous version. |
+| `POST` | `/api/file/versions/<id>/restore?path=...` | Make a previous version live again (source `restore`). The content it replaces is kept as a version too. |
 
 ```bash
 # Publish (or update) a page
@@ -246,7 +264,7 @@ curl -s -X PUT --data-binary @spec.html "http://localhost:4747/api/upload/docs/s
 for f in *.png; do curl -s -X PUT --data-binary "@$f" "http://localhost:4747/api/upload/shots/$f"; done
 ```
 
-Upload paths get the same traversal protection as everything else, must end in a supported extension, may not contain hidden (`.`-prefixed) segments, and are capped at `UPLOAD_MAX_BYTES` (default 20 MB). Writes are atomic (temp file + rename). Each upload/delete is logged with the client address.
+Upload paths get the same traversal protection as everything else, must end in a supported extension, may not contain hidden (`.`-prefixed) segments, and are capped at `UPLOAD_MAX_BYTES` (default 20 MB). Writes are atomic (temp file + rename). A write the server cannot make, such as into a folder it has no permission for, returns `500` with JSON `{ error, code, path }` (for example `code: "EACCES"`). Each upload/delete is logged with the client address.
 
 The same flag enables rename and archive:
 
@@ -299,6 +317,7 @@ curl -s "http://localhost:4747/api/updates?since=$SINCE" \
 - `HOST` (default `0.0.0.0`)
 - `UPLOADS_ENABLED` (default off) — enable the file upload/delete API (and the Upload button in the UI). When off, the served directory is never written to.
 - `UPLOAD_MAX_BYTES` (default `20971520`, 20 MB) — per-file upload size cap.
+- `VERSIONS_KEEP` (default `20`) — previous versions kept per file when an upload replaces it; `0` keeps none.
 - `DEFAULT_VISIBILITY` (default `private`) — what a signed-in user's first upload of a path defaults to: `private` (only the uploader until they share it) or `everyone`. Only meaningful alongside `TRUST_IDENTITY_HEADER`; anonymous uploads have no owner and are always visible to everyone.
 - `TRUST_IDENTITY_HEADER` (default unset) — name of a request header carrying a verified identity, e.g. `X-Forwarded-Email` from an authenticating reverse proxy. When set, the header value stamps authorship on comments, replies, and uploads (overriding any client-supplied name — the UI shows the signed-in name and locks the field), appears in audit logs, `/api/root` reports it (with a derived home-folder suggestion, e.g. `eric.olson@corp.com` → `eric_olson`), and it is the identity that per-document [sharing](#sharing) is evaluated against. **Only set this when an auth proxy in front of the app strips inbound copies of the header** — otherwise any client can spoof it. Leave unset (the default) and authorship stays client-supplied exactly as before.
 

@@ -12,6 +12,7 @@ const ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'hc-up-test-'));
 process.env.HTML_DIR = ROOT;
 process.env.UPLOADS_ENABLED = '1';
 process.env.UPLOAD_MAX_BYTES = '1000';
+process.env.VERSIONS_KEEP = '2';
 process.env.TRUST_IDENTITY_HEADER = 'X-Test-User';
 // Signed-in uploads default to private; this file tests the upload flows
 // themselves, so pin the open default (permissions.test.js covers sharing).
@@ -313,6 +314,37 @@ test('upload API', async (t) => {
     const back = await (await fetch(`${base}/api/file/comments?path=docs/gone`)).json();
     assert.strictEqual(back.comments.length, 1);
   });
+
+  await t.test('replaced content is kept as versions, newest first, capped at VERSIONS_KEEP', async () => {
+    for (const n of [1, 2, 3, 4]) {
+      await fetch(`${base}/api/upload/docs/history.md`, { method: 'PUT', body: `# v${n}\n` });
+    }
+    const list = await (await fetch(`${base}/api/file/versions?path=docs/history`)).json();
+    // VERSIONS_KEEP=2: v1 was dropped, v3 is newest.
+    const bodies = await Promise.all(list.versions.map(async (v) =>
+      (await fetch(`${base}/api/file/versions/${v.id}/raw?path=docs/history`)).text()));
+    assert.deepStrictEqual(bodies, ['# v3\n', '# v2\n']);
+    assert.strictEqual(list.lastWrite.source, 'upload');
+    // The capped-out copy is gone from disk too, not just from the index.
+    const hash = require('crypto').createHash('sha1').update('docs/history.md').digest('hex');
+    const stored = fs.readdirSync(path.join(ROOT, '.html-comments', 'versions', hash));
+    assert.strictEqual(stored.filter((f) => f !== 'index.json').length, 2);
+  });
+
+  await t.test('an unwritable folder returns a JSON error naming the path', async () => {
+    fs.mkdirSync(path.join(ROOT, 'locked'));
+    fs.chmodSync(path.join(ROOT, 'locked'), 0o555);
+    try {
+      const res = await fetch(`${base}/api/upload/locked/page.html`, { method: 'PUT', body: '<p>x</p>' });
+      assert.strictEqual(res.status, 500);
+      const body = await res.json();
+      assert.strictEqual(body.code, 'EACCES');
+      assert.strictEqual(body.path, 'locked/page.html');
+      assert.match(body.error, /cannot write locked\/page\.html: permission denied/);
+    } finally {
+      fs.chmodSync(path.join(ROOT, 'locked'), 0o755);
+    }
+  });
 });
 
 test('move and archive', async (t) => {
@@ -431,6 +463,7 @@ test('change feed', async (t) => {
   assert.deepStrictEqual(kinds, ['uploaded', 'created', 'replied', 'resolved', 'deleted', 'removed']);
   const uploaded = events.find((e) => e.kind === 'uploaded' && e.path === 'feed/doc');
   assert.strictEqual(uploaded.author, 'eric@corp.com');
+  assert.strictEqual(uploaded.source, 'upload');
   assert.strictEqual(uploaded.file, 'feed/doc.md');
   const replied = events.find((e) => e.kind === 'replied');
   assert.strictEqual(replied.commentId, created.id);
