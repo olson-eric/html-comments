@@ -178,6 +178,54 @@ test('review batches wake agents and remain durable until polled', async (t) => 
     });
   });
 
+  await t.test('resolving or deleting queued comments shrinks and then drops the batch', async () => {
+    const add = async (text) => {
+      const res = await fetch(`${base}/api/file/comments?path=clean`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ anchor: { startIdx: 0, length: 5, quote: 'Clean' }, text, author: 'reviewer' }),
+      });
+      return (await res.json()).id;
+    };
+    const queued = async () => (await (await fetch(`${base}/api/agent/queue`)).json()).jobs;
+    const first = await add('Fix one');
+    const second = await add('Fix two');
+    await fetch(`${base}/api/agent/queue?path=clean`, { method: 'POST' });
+    const leased = await (await fetch(`${base}/api/agent/poll?path=clean&timeout=1&lease=10`)).json();
+
+    await fetch(`${base}/api/file/comments/${first}/complete?path=clean`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: 'Done', author: 'agent' }),
+    });
+    const [remaining] = await queued();
+    assert.deepStrictEqual(remaining.comments.map((comment) => comment.id), [second]);
+    assert.strictEqual(remaining.status, 'leased');
+
+    await fetch(`${base}/api/file/comments/${second}?path=clean`, { method: 'DELETE' });
+    assert.deepStrictEqual(await queued(), []);
+
+    // The agent's ack after resolving everything still succeeds.
+    const ack = await fetch(`${base}/api/agent/jobs/${leased.job.id}/ack`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ leaseId: leased.job.lease.id }),
+    });
+    assert.strictEqual(ack.status, 200);
+    assert.strictEqual((await ack.json()).alreadyRemoved, true);
+
+    // An unleased batch is dropped too, so no later poll is handed resolved comments.
+    const third = await add('Fix three');
+    await fetch(`${base}/api/agent/queue?path=clean`, { method: 'POST' });
+    await fetch(`${base}/api/file/comments/${third}?path=clean`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ resolved: true }),
+    });
+    assert.deepStrictEqual(await queued(), []);
+    assert.strictEqual((await fetch(`${base}/api/agent/poll?timeout=1`)).status, 204);
+  });
+
   await t.test('poll timeout returns no content', async () => {
     const res = await fetch(`${base}/api/agent/poll?timeout=1`);
     assert.strictEqual(res.status, 204);

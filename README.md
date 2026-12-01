@@ -235,8 +235,8 @@ returned job and lease IDs. An expired lease makes the same job pollable again.
 | --- | --- | --- |
 | `GET` | `/api/agent/queue` | Non-destructively list accessible queued and leased review batches. |
 | `GET` | `/api/agent/poll?path=docs/spec&timeout=25&lease=300` | Wait up to 30 seconds for and lease a review batch. With `path`, only that document is eligible; otherwise the oldest accessible batch is leased. Leases may be 1–3600 seconds. When `path` has nothing queued, its open comments return at once as `{ job: null, review: { path, file, comments }, prompt }`, with no lease to ack; if another agent holds a lease on that document, the poll waits instead. |
-| `POST` | `/api/agent/queue?path=...` | Bundle all open comments on a document and wake a waiting agent. Repeated sends for the same document/recipient are coalesced. |
-| `POST` | `/api/agent/jobs/:jobId/ack` | With `{ leaseId }`, acknowledge and remove a completed leased batch. |
+| `POST` | `/api/agent/queue?path=...` | Bundle all open comments on a document and wake a waiting agent. Repeated sends for the same document/recipient are coalesced. Resolving or deleting a comment removes it from queued batches, and a batch with no comments left is dropped. |
+| `POST` | `/api/agent/jobs/:jobId/ack` | With `{ leaseId }`, acknowledge and remove a completed leased batch. A batch already dropped because all its comments were resolved acknowledges with `alreadyRemoved: true`. |
 | `GET` | `/api/agent/status?path=...` | Report queued batches and whether an agent is currently waiting. |
 
 On identity-enabled deployments, the poll request must authenticate through
