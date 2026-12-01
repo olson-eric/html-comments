@@ -1591,6 +1591,8 @@ async function saveDocument() {
       headers: {
         'Content-Type': 'text/plain; charset=utf-8',
         'X-Document-Modified-At': editorModifiedAt,
+        'X-Upload-Source': 'editor',
+        'X-Upload-Author': encodeURIComponent(authorInput.value || ''),
       },
       body: source,
     });
@@ -2307,7 +2309,8 @@ async function addReply(commentId, text) {
   const res = await fetch(`api/file/comments/${commentId}/replies${apiQS}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ text, author: authorInput.value || 'Anonymous' }),
+    // A reviewer's reply in the viewer always reopens the thread.
+    body: JSON.stringify({ text, author: authorInput.value || 'Anonymous', reopen: true }),
   });
   if (!res.ok) {
     flash('Failed to reply');
