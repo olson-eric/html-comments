@@ -23,7 +23,7 @@ const authorInput = document.getElementById('author');
 const sendToAgentBtn = document.getElementById('send-to-agent');
 const agentStatus = document.getElementById('agent-status');
 // Last /api/agent/status result, plus an error from the last dispatch, if any.
-const agentDispatch = { waiting: false, queued: 0, note: '' };
+const agentDispatch = { waiting: false, queued: 0, unsent: 0, note: '' };
 const nameDialog = document.getElementById('name-dialog');
 const nameForm = document.getElementById('name-form');
 const nameInput = document.getElementById('name-input');
@@ -1015,7 +1015,7 @@ function shellQuote(value) {
 
 function updateAgentDispatch() {
   const count = state.comments.filter((comment) => !comment.resolved).length;
-  const { waiting, queued, note } = agentDispatch;
+  const { waiting, queued, unsent, note } = agentDispatch;
   sendToAgentBtn.disabled = count === 0;
   sendToAgentBtn.textContent = waiting && count ? `Send ${count} to agent` : 'Copy for agent';
   sendToAgentBtn.title = waiting
@@ -1023,6 +1023,8 @@ function updateAgentDispatch() {
     : 'Copy instructions to paste into an agent, and queue the open comments for it';
   if (note) agentStatus.textContent = note;
   else if (!count) agentStatus.textContent = 'No open comments';
+  // Comments added after the last send wait for the next one, so say so.
+  else if (queued && unsent) agentStatus.textContent = `Queued · ${unsent} newer not sent`;
   else if (queued) agentStatus.textContent = waiting ? 'Queued · agent waiting' : 'Queued · waiting for an agent to poll';
   else agentStatus.textContent = waiting ? 'Agent waiting' : 'No agent waiting';
 }
@@ -1034,6 +1036,7 @@ async function pollAgentStatus() {
     const status = await res.json();
     agentDispatch.waiting = Boolean(status.agentWaiting);
     agentDispatch.queued = status.queued || 0;
+    agentDispatch.unsent = status.unsent || 0;
     updateAgentDispatch();
   } catch {}
 }

@@ -780,10 +780,13 @@ function leaseExpired(job, now = Date.now()) {
   return !job.lease || Date.parse(job.lease.expiresAt) <= now;
 }
 
+// One agent works a page at a time: a follow-up batch waits until the page's
+// leased batch is acknowledged or its lease expires.
 function leaseAgentJob(identity, leaseSeconds, file = null) {
   const jobs = readAgentQueue();
+  const busy = new Set(jobs.filter((job) => !leaseExpired(job)).map((job) => job.file));
   const index = jobs.findIndex(
-    (job) => (!file || job.file === file) && agentCanReceive(job, identity) && leaseExpired(job)
+    (job) => (!file || job.file === file) && !busy.has(job.file) && agentCanReceive(job, identity)
   );
   if (index === -1) return null;
   const job = jobs[index];
@@ -830,19 +833,35 @@ function wakeAgentWaiters() {
 // thread that has since been resolved or deleted, and a job with nothing left
 // to address is dropped even if its agent never acks. A lease is kept: the
 // remaining snapshot is a subset of what the agent already received.
+// A leased batch dropped this way counts as a finished round, so it records
+// the same `completed` event an ack does.
 function pruneAgentJobs(relPath, data) {
   const open = new Set(activeComments(data).filter((comment) => !comment.resolved).map((comment) => comment.id));
   const jobs = readAgentQueue();
   let changed = false;
+  const finished = [];
   const kept = jobs.filter((job) => {
     if (job.file !== relPath) return true;
     const comments = job.comments.filter((comment) => open.has(comment.id));
     if (comments.length === job.comments.length) return true;
     changed = true;
     job.comments = comments;
+    if (!comments.length && job.lease) finished.push(job);
     return comments.length > 0;
   });
-  if (changed) writeAgentQueue(kept);
+  if (!changed) return;
+  writeAgentQueue(kept);
+  for (const job of finished) recordCompleted(job);
+  if (finished.length) wakeAgentWaiters();
+}
+
+function recordCompleted(job, author) {
+  recordEvent('completed', { doc: job.path, rel: job.file }, {
+    author,
+    source: job.source,
+    jobId: job.id,
+    unresolvedCount: job.comments.length,
+  });
 }
 
 function migrateAgentJobs(oldRel, newRel) {
@@ -1017,20 +1036,62 @@ function filterDocuments(documents, status) {
   return documents;
 }
 
+// Open threads that no queued or leased batch holds, from anyone, so a
+// router never queues a thread someone else already sent.
+function unsentComments(rel, jobs = readAgentQueue()) {
+  const sent = new Set(jobs.filter((job) => job.file === rel).flatMap((job) => job.comments.map((c) => c.id)));
+  return activeComments(readComments(rel)).filter((comment) => !comment.resolved && !sent.has(comment.id));
+}
+
+// status=unsent with quietFor/maxWait (seconds) lets a stateless cron debounce:
+// a page is ready once its unsent threads have been quiet for quietFor, or its
+// oldest unsent thread has waited maxWait, whichever comes first.
+function unsentDocuments(documents, quietFor, maxWait, now = Date.now()) {
+  const jobs = readAgentQueue();
+  const ready = [];
+  for (const doc of documents) {
+    if (!doc.openCount) continue;
+    const unsent = unsentComments(doc.file, jobs);
+    if (!unsent.length) continue;
+    const created = unsent.map((comment) => comment.createdAt).sort();
+    const firstUnsentAt = created[0];
+    const unsentActivityAt = latestTimestamp(unsent);
+    const quiet = quietFor === null || now - Date.parse(unsentActivityAt) >= quietFor * 1000;
+    const overdue = maxWait !== null && now - Date.parse(firstUnsentAt) >= maxWait * 1000;
+    if (quiet || overdue) ready.push({ ...doc, unsentCount: unsent.length, firstUnsentAt, unsentActivityAt });
+  }
+  return ready.sort((a, b) => a.firstUnsentAt.localeCompare(b.firstUnsentAt));
+}
+
+function secondsParam(value) {
+  if (value === undefined) return null;
+  const n = Number(value);
+  return Number.isFinite(n) && n >= 0 ? n : undefined;
+}
+
 // Flat, bounded discovery is easier for agents than recursively walking the
 // UI-oriented tree. Defaults to the review inbox: documents needing action.
 router.get('/api/documents', (req, res) => {
   const requestedStatus = req.query.status || 'open';
-  if (!['all', 'open', 'resolved', 'uncommented'].includes(requestedStatus)) {
-    return res.status(400).json({ error: 'status must be one of open, resolved, uncommented, all' });
+  if (!['all', 'open', 'resolved', 'uncommented', 'unsent'].includes(requestedStatus)) {
+    return res.status(400).json({ error: 'status must be one of open, unsent, resolved, uncommented, all' });
   }
   const status = requestedStatus;
+  const quietFor = secondsParam(req.query.quietFor);
+  const maxWait = secondsParam(req.query.maxWait);
+  if (quietFor === undefined || maxWait === undefined) {
+    return res.status(400).json({ error: 'quietFor and maxWait must be non-negative numbers of seconds' });
+  }
+  if ((quietFor !== null || maxWait !== null) && status !== 'unsent') {
+    return res.status(400).json({ error: 'quietFor and maxWait only apply to status=unsent' });
+  }
   const requestedLimit = Number(req.query.limit);
   if (req.query.limit !== undefined && (!Number.isFinite(requestedLimit) || requestedLimit < 1)) {
     return res.status(400).json({ error: 'limit must be a positive number' });
   }
   const limit = Number.isFinite(requestedLimit) ? Math.max(1, Math.min(200, Math.floor(requestedLimit))) : 50;
-  const matching = filterDocuments(visibleDocuments(identityFor(req)), status);
+  const documents = visibleDocuments(identityFor(req));
+  const matching = status === 'unsent' ? unsentDocuments(documents, quietFor, maxWait) : filterDocuments(documents, status);
   res.json({
     count: matching.length,
     status,
@@ -1134,6 +1195,9 @@ router.post('/api/agent/jobs/:jobId/ack', (req, res) => {
   if (leaseExpired(job)) return res.status(409).json({ error: 'lease expired; poll again before acknowledging' });
   jobs.splice(index, 1);
   writeAgentQueue(jobs);
+  recordCompleted(job, eventAuthor(req));
+  // The page is free again, so a follow-up batch can go out.
+  wakeAgentWaiters();
   res.json({ acknowledged: true, id: job.id, path: job.path });
 });
 
@@ -1144,11 +1208,16 @@ router.get('/api/agent/status', (req, res) => {
   const identity = identityFor(req);
   const queued = readAgentQueue().filter((job) => job.file === f.rel && agentCanReceive(job, identity)).length;
   const waiting = [...agentWaiters].some((waiter) => normIdentity(waiter.identity) === normIdentity(identity));
-  res.json({ path: f.doc, file: f.rel, queued, agentWaiting: waiting });
+  const unsent = unsentComments(f.rel).length;
+  res.json({ path: f.doc, file: f.rel, queued, unsent, agentWaiting: waiting });
 });
 
 // Snapshot all currently open threads into one durable job. Comments can keep
 // arriving afterward; the reviewer decides when to send the next batch.
+// While an agent holds a lease on the page, its batch is left alone and the
+// threads it was not handed (new, or changed since) go into one follow-up
+// job instead. Every new or changed batch records a `queued` event, so a
+// router can dispatch on the reviewer's send rather than on each comment.
 router.post('/api/agent/queue', (req, res) => {
   const f = resolveFile(req.query.path);
   if (!f) return res.status(404).json({ error: 'not found' });
@@ -1162,47 +1231,54 @@ router.post('/api/agent/queue', (req, res) => {
   const source = (rawSource || '').trim().slice(0, 40) || undefined;
   const comments = activeComments(readComments(f.rel)).filter((comment) => !comment.resolved);
   if (!comments.length) return res.status(400).json({ error: 'no open comments to send' });
-  const jobs = readAgentQueue();
+  let jobs = readAgentQueue();
   const requestedBy = identityFor(req) || undefined;
-  const existing = jobs.find(
+  const mine = jobs.filter(
     (job) => job.file === f.rel && normIdentity(job.requestedBy) === normIdentity(requestedBy)
   );
-  if (existing) {
-    if (JSON.stringify(existing.comments) !== JSON.stringify(comments)) {
-      existing.comments = comments;
-      // A changed snapshot supersedes any copy already handed out. Revoking
-      // its lease ensures the stale worker cannot ack away the new feedback.
-      delete existing.lease;
-      writeAgentQueue(jobs);
-      wakeAgentWaiters();
-    }
+  const inFlight = mine.filter((job) => !leaseExpired(job));
+  const handedOut = new Map(inFlight.flatMap((job) => job.comments.map((c) => [c.id, JSON.stringify(c)])));
+  const batch = comments.filter((comment) => handedOut.get(comment.id) !== JSON.stringify(comment));
+  // Unleased batches (including expired leases) merge into the oldest one.
+  const [pending, ...superseded] = mine.filter((job) => leaseExpired(job));
+  const existing = pending || inFlight[0];
+  const unchanged = pending && !superseded.length && JSON.stringify(pending.comments) === JSON.stringify(batch);
+  if (existing && (!batch.length || unchanged)) {
     return res.json({
       id: existing.id,
       path: existing.path,
-      commentCount: comments.length,
+      commentCount: existing.comments.length,
       source: existing.source,
       deduplicated: true,
     });
   }
-  const job = {
-    id: newId(),
-    createdAt: new Date().toISOString(),
-    requestedBy,
-    source,
-    path: f.doc,
-    file: f.rel,
-    comments,
-  };
-  jobs.push(job);
+  jobs = jobs.filter((job) => !superseded.includes(job));
+  let job = pending;
+  if (job) {
+    job.comments = batch;
+    delete job.lease;
+  } else {
+    job = { id: newId(), createdAt: new Date().toISOString(), requestedBy, source, path: f.doc, file: f.rel, comments: batch };
+    jobs.push(job);
+  }
   writeAgentQueue(jobs);
   recordEvent('queued', f, {
     author: eventAuthor(req),
     source,
-    commentCount: comments.length,
+    commentCount: batch.length,
+    commentIds: batch.map((comment) => comment.id),
     jobId: job.id,
+    ...(job === pending ? { updated: true } : {}),
+    ...(inFlight.length ? { followsJobId: inFlight[0].id } : {}),
   });
   wakeAgentWaiters();
-  res.json({ id: job.id, path: job.path, commentCount: comments.length, source });
+  res.json({
+    id: job.id,
+    path: job.path,
+    commentCount: batch.length,
+    source: job.source,
+    ...(job === pending ? { deduplicated: true } : {}),
+  });
 });
 
 router.get('/api/file', (req, res) => {
