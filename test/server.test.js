@@ -11,11 +11,13 @@ const path = require('path');
 const ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'hc-test-'));
 process.env.HTML_DIR = ROOT;
 delete process.env.BASE_PATH;
+process.env.NO_CACHE_PATHS = 'index.html';
 
 fs.mkdirSync(path.join(ROOT, 'docs'));
 fs.mkdirSync(path.join(ROOT, 'shots'));
 fs.writeFileSync(path.join(ROOT, 'docs', 'spec.html'), '<html><head><title>The Spec</title></head><body>hello spec</body></html>');
 fs.writeFileSync(path.join(ROOT, 'docs', 'spec.md'), '# Spec (markdown twin)\n');
+fs.writeFileSync(path.join(ROOT, 'index.html'), '<html><body>build 1</body></html>');
 fs.writeFileSync(path.join(ROOT, 'notes.md'), '# Notes\n\nsome notes\n');
 fs.writeFileSync(path.join(ROOT, 'data.json'), '{"message":"<select this>"}\n');
 fs.writeFileSync(path.join(ROOT, 'events.jsonl'), '{"id":1}\n{"id":2}\n');
@@ -109,6 +111,18 @@ test('HTTP routes', async (t) => {
     assert.strictEqual(res.status, 200);
     assert.match(res.headers.get('content-disposition'), /^attachment; filename="spec\.html"$/);
     assert.match(await res.text(), /hello spec/);
+  });
+
+  await t.test('raw serves NO_CACHE_PATHS files with no-store; other files revalidate', async () => {
+    const index = await fetch(`${base}/raw/index.html`);
+    assert.strictEqual(index.status, 200);
+    assert.match(index.headers.get('cache-control'), /no-store/);
+    assert.strictEqual(index.headers.get('pragma'), 'no-cache');
+    assert.match(await index.text(), /build 1/);
+    // Unlisted files keep express's default, which revalidates via ETag.
+    const spec = await fetch(`${base}/raw/docs/spec.html`);
+    assert.strictEqual(spec.headers.get('cache-control'), 'public, max-age=0');
+    assert.strictEqual(spec.headers.get('pragma'), null);
   });
 
   await t.test('viewer serves at /v/<doc-path> and canonicalizes', async () => {

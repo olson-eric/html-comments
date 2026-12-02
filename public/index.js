@@ -218,10 +218,18 @@ function rowTime(node) {
   return `<span class="tree-time" title="${what}: ${escapeHtml(new Date(iso).toLocaleString())}">${timeAgo(iso)}</span>`;
 }
 
+// The name typed in the viewer, sent so upload, move and archive events carry
+// it on deployments without an identity header. Percent-encoded because
+// header values must be Latin-1. Uploads read X-Upload-Author instead.
+function authorHeaders(header = 'X-Author') {
+  const name = (localStorage.getItem('hc:author') || '').trim();
+  return name ? { [header]: encodeURIComponent(name) } : {};
+}
+
 async function apiMove(from, to) {
   const res = await fetch('api/move', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', ...authorHeaders() },
     body: JSON.stringify({ from, to }),
   });
   if (!res.ok) {
@@ -235,7 +243,7 @@ async function apiMove(from, to) {
 async function apiArchive(docPath, archived) {
   const res = await fetch(`api/archive?path=${encodeURIComponent(docPath)}`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', ...authorHeaders() },
     body: JSON.stringify({ archived }),
   });
   if (!res.ok) {
@@ -523,6 +531,7 @@ uploadGo.addEventListener('click', async () => {
     try {
       const res = await fetch(`api/upload/${encodePath(destPathFor(name))}`, {
         method: 'PUT',
+        headers: authorHeaders('X-Upload-Author'),
         body: pending.file,
       });
       if (!res.ok) {
