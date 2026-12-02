@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const { spawn } = require('child_process');
 
@@ -8,16 +9,22 @@ const DEFAULT_HEADERS = process.env.HTML_COMMENTS_TOKEN
   ? { Authorization: `Bearer ${process.env.HTML_COMMENTS_TOKEN}` }
   : {};
 const DEFAULT_AUTHOR = process.env.HTML_COMMENTS_AUTHOR || 'agent';
+// Names the agent on writes whose body has no author field (publish, resolve,
+// queue), so their change-feed events carry it when no identity header is set.
+const AUTHOR_HEADERS = { 'X-Author': encodeURIComponent(DEFAULT_AUTHOR) };
 // Fits under common agent tool-call limits; agents re-run poll to keep waiting.
 const DEFAULT_POLL_TIMEOUT = 60;
-const COMMANDS = new Set(['serve', 'list', 'show', 'queue', 'poll', 'ack', 'reply', 'resolve', 'publish', 'updates', 'open', 'help']);
+const COMMANDS = new Set(['serve', 'list', 'show', 'queue', 'poll', 'ack', 'reply', 'resolve', 'publish', 'fetch', 'versions', 'restore', 'updates', 'open', 'help']);
+// The modifiedAt of each file as this publisher last wrote or fetched it, so
+// publish can refuse to overwrite a change it has not seen.
+const STATE_FILE = process.env.HTML_COMMENTS_STATE || path.join(os.homedir(), '.config', 'html-comments', 'publish-state.json');
 
 function output(value) {
   process.stdout.write(`${JSON.stringify(value, null, 2)}\n`);
 }
 
-function fail(code, message, hint, exitCode = 1) {
-  output({ error: { code, message, ...(hint ? { hint } : {}) } });
+function fail(code, message, hint, exitCode = 1, details = null) {
+  output({ error: { code, message, ...(hint ? { hint } : {}), ...(details ? { details } : {}) } });
   process.exitCode = exitCode;
 }
 
@@ -60,11 +67,13 @@ async function request(server, route, options = {}, query = {}) {
   }
   if (response.status === 204) return null;
   const type = response.headers.get('content-type') || '';
+  if (options.raw && response.ok) return Buffer.from(await response.arrayBuffer());
   const body = type.includes('json') ? await response.json() : await response.text();
   if (!response.ok) {
     const message = typeof body === 'object' && body?.error ? body.error : String(body || response.statusText);
     const error = new Error(message);
     error.code = `HTTP_${response.status}`;
+    error.body = body;
     throw error;
   }
   return body;
@@ -72,6 +81,47 @@ async function request(server, route, options = {}, query = {}) {
 
 function encodePath(value) {
   return value.split('/').map(encodeURIComponent).join('/');
+}
+
+function stateKey(server, file) {
+  return `${server.replace(/\/+$/, '')}|${path.posix.normalize(file.replace(/\\/g, '/'))}`;
+}
+
+function readState() {
+  try {
+    return JSON.parse(fs.readFileSync(STATE_FILE, 'utf8'));
+  } catch {
+    return {};
+  }
+}
+
+function remember(server, file, modifiedAt) {
+  const state = readState();
+  state[stateKey(server, file)] = modifiedAt;
+  fs.mkdirSync(path.dirname(STATE_FILE), { recursive: true });
+  fs.writeFileSync(STATE_FILE, `${JSON.stringify(state, null, 2)}\n`);
+}
+
+const SOURCE_LABELS = {
+  editor: 'an in-viewer edit',
+  cli: 'another CLI publish',
+  upload: 'an upload',
+  restore: 'a version restore',
+};
+
+// A refused publish says when the file changed, how, and how to merge.
+function conflictError(body, target) {
+  const file = body.file || target;
+  const doc = body.path || file;
+  const last = body.lastWrite;
+  const how = last
+    ? `${SOURCE_LABELS[last.source] || last.source}${last.author ? ` by ${last.author}` : ''}`
+    : 'a change made outside html-comments';
+  const error = new Error(`${file} changed at ${body.modifiedAt} (${how}) since this publisher last wrote it. Nothing was overwritten.`);
+  error.code = 'PUBLISH_CONFLICT';
+  error.hint = `Run \`html-comments fetch ${doc} --out <file>\` to download the live version, merge your changes into it, then publish again. To overwrite it anyway, add --force; the replaced version is kept and \`html-comments versions ${doc}\` lists it.`;
+  error.details = { path: doc, file, modifiedAt: body.modifiedAt, lastWrite: last || null, inViewerEdit: last?.source === 'editor' };
+  return error;
 }
 
 function readStdin() {
@@ -91,21 +141,27 @@ function help() {
     commands: {
       'html-comments': 'Show documents needing attention and queued feedback',
       'html-comments serve [dir]': 'Start the review server',
-      'html-comments list [--status open|resolved|uncommented|all]': 'List documents',
+      'html-comments list [--status open|unsent|resolved|uncommented|all]': 'List documents',
+      'html-comments list --status unsent [--quiet-for seconds] [--max-wait seconds]': 'List pages whose open comments are not queued yet and have gone quiet, or have waited too long; for routers on a cron',
       'html-comments show <doc> [--content]': 'Show a document and its threads, optionally including rendered HTML',
       'html-comments queue': 'Non-destructively list queued feedback',
+      'html-comments queue <doc> [--source name]': 'Queue a document\'s open comments for an agent, recording who queued them (default source: cli)',
       'html-comments poll [--path doc] [--timeout seconds] [--lease seconds]': `Lease a feedback batch, waiting up to ${DEFAULT_POLL_TIMEOUT}s by default; with --path and nothing queued, return that page's open comments`,
       'html-comments ack <job-id> <lease-id>': 'Acknowledge and remove a completed feedback batch',
-      'html-comments reply <doc> <comment-id> <text> [--resolve] [--stdin]': 'Reply, optionally resolving atomically',
+      'html-comments reply <doc> <comment-id> <text> [--resolve] [--reopen] [--stdin]': 'Reply, optionally resolving atomically; a reply leaves a resolved thread resolved unless --reopen is passed',
       'html-comments resolve <doc> <comment-id>': 'Resolve a comment thread',
-      'html-comments publish <file> [--to path]': 'Publish or update an artifact',
+      'html-comments publish <file> [--to path] [--force]': 'Publish or update an artifact; refuses to overwrite changes made since this publisher last wrote or fetched it unless --force',
+      'html-comments fetch <doc> --out <file> [--version id]': 'Download the live file (or a previous version) so local changes can be merged into it',
+      'html-comments versions <doc>': 'List previous versions kept when uploads replaced the file',
+      'html-comments restore <doc> <version-id>': 'Restore a previous version (the current one is kept as a version too)',
       'html-comments updates [--since ISO-time]': 'Read activity',
       'html-comments open <doc>': 'Print the browser review URL',
     },
     options: {
       '--server <url>': 'Override HTML_COMMENTS_URL',
       HTML_COMMENTS_TOKEN: 'Optional bearer token sent without displaying it',
-      HTML_COMMENTS_AUTHOR: 'Reply author when no verified proxy identity is present (default: agent)',
+      HTML_COMMENTS_AUTHOR: 'Author of replies and of publish, resolve, and queue events when no verified proxy identity is present (default: agent)',
+      HTML_COMMENTS_STATE: `Where publish remembers what it last wrote (default: ${STATE_FILE})`,
     },
   });
 }
@@ -151,8 +207,10 @@ async function main() {
   if (command === 'list') {
     const status = takeOption(args, '--status', 'open');
     const limit = takeOption(args, '--limit', '50');
+    const quietFor = takeOption(args, '--quiet-for', undefined);
+    const maxWait = takeOption(args, '--max-wait', undefined);
     if (args.length) throw new Error(`unknown argument: ${args[0]}`);
-    const result = await request(server, '/api/documents', {}, { status, limit });
+    const result = await request(server, '/api/documents', {}, { status, limit, quietFor, maxWait });
     result.next_step = result.count
       ? 'Run `html-comments show <doc>` to inspect a document.'
       : `No ${status} documents found.`;
@@ -172,7 +230,17 @@ async function main() {
   }
 
   if (command === 'queue') {
+    const source = takeOption(args, '--source', 'cli');
+    const doc = args.shift();
     if (args.length) throw new Error(`unknown argument: ${args[0]}`);
+    if (doc) {
+      const queued = await request(server, '/api/agent/queue', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...AUTHOR_HEADERS },
+        body: JSON.stringify({ source }),
+      }, { path: doc });
+      return output({ ...queued, next_step: 'Feedback queued. An agent picks it up with `html-comments poll`.' });
+    }
     const result = await request(server, '/api/agent/queue');
     result.next_step = result.count
       ? 'Run `html-comments poll` to lease the oldest queued review.'
@@ -197,16 +265,19 @@ async function main() {
         lease: leaseValue,
       });
       // The structured review is sufficient; omit the server's duplicate prose prompt.
+      const questions = (result?.job || result?.review)?.comments?.some((comment) => comment.question)
+        ? ' Comments with "question": true ask for an answer: reply and resolve without editing the document.'
+        : '';
       if (result?.job) {
         return output({
           review: result.job,
-          next_step: 'Apply each comment, then reply and resolve its thread. Finally run `html-comments ack <job-id> <lease-id>`.',
+          next_step: 'Apply each comment, then reply and resolve its thread. Finally run `html-comments ack <job-id> <lease-id>`.' + questions,
         });
       }
       if (result?.review) {
         return output({
           review: result.review,
-          next_step: 'Apply each comment, then reply and resolve its thread. Nothing was queued, so there is nothing to ack.',
+          next_step: 'Apply each comment, then reply and resolve its thread. Nothing was queued, so there is nothing to ack.' + questions,
         });
       }
     }
@@ -226,17 +297,20 @@ async function main() {
 
   if (command === 'reply') {
     const resolve = takeFlag(args, '--resolve');
+    const reopen = takeFlag(args, '--reopen');
     const stdin = takeFlag(args, '--stdin');
     const doc = args.shift();
     const commentId = args.shift();
     if (stdin && args.length) throw new Error('reply text cannot be supplied with --stdin');
     const text = stdin ? await readStdin() : args.join(' ');
-    if (!doc || !commentId || !text.trim()) throw new Error('usage: html-comments reply <doc> <comment-id> <text> [--resolve] [--stdin]');
+    if (!doc || !commentId || !text.trim()) throw new Error('usage: html-comments reply <doc> <comment-id> <text> [--resolve] [--reopen] [--stdin]');
+    if (resolve && reopen) throw new Error('--resolve and --reopen cannot be combined');
     const route = `/api/file/comments/${encodeURIComponent(commentId)}/${resolve ? 'complete' : 'replies'}`;
     const result = await request(server, route, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ text, author: DEFAULT_AUTHOR }),
+      // An agent's follow-up note on a resolved thread should not reopen it.
+      body: JSON.stringify({ text, author: DEFAULT_AUTHOR, ...(resolve ? {} : { reopen }) }),
     }, { path: doc });
     return output({ ...result, next_step: resolve ? 'Thread resolved. Continue with the next open comment.' : 'Reply added.' });
   }
@@ -246,7 +320,7 @@ async function main() {
     if (!doc || !commentId || rest.length) throw new Error('usage: html-comments resolve <doc> <comment-id>');
     const result = await request(server, `/api/file/comments/${encodeURIComponent(commentId)}`, {
       method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...AUTHOR_HEADERS },
       body: JSON.stringify({ resolved: true }),
     }, { path: doc });
     return output({ comment: result, next_step: 'Thread resolved.' });
@@ -254,12 +328,71 @@ async function main() {
 
   if (command === 'publish') {
     const to = takeOption(args, '--to', null);
+    const force = takeFlag(args, '--force');
     const file = args.shift();
-    if (!file || args.length) throw new Error('usage: html-comments publish <file> [--to path]');
+    if (!file || args.length) throw new Error('usage: html-comments publish <file> [--to path] [--force]');
     const target = to || path.basename(file);
     const body = fs.readFileSync(file);
-    const result = await request(server, `/api/upload/${encodePath(target)}`, { method: 'PUT', body });
+    const headers = { 'X-Upload-Source': 'cli', 'X-Upload-Author': encodeURIComponent(DEFAULT_AUTHOR) };
+    const seen = readState()[stateKey(server, target)];
+    if (force) headers['X-Upload-Force'] = '1';
+    else if (seen) headers['X-Document-Modified-At'] = seen;
+    let result;
+    try {
+      result = await request(server, `/api/upload/${encodePath(target)}`, { method: 'PUT', headers, body });
+    } catch (error) {
+      if (error.code === 'HTTP_409' && error.body?.modifiedAt) throw conflictError(error.body, target);
+      throw error;
+    }
+    remember(server, target, result.modifiedAt);
     return output({ document: result, next_step: `Open ${server.replace(/\/+$/, '')}/v/${encodePath(result.path)} for review.` });
+  }
+
+  if (command === 'fetch') {
+    const out = takeOption(args, '--out', null);
+    const version = takeOption(args, '--version', null);
+    const doc = args.shift();
+    if (!doc || !out || args.length) throw new Error('usage: html-comments fetch <doc> --out <file> [--version id]');
+    const meta = await request(server, '/api/file', {}, { path: doc });
+    const content = version
+      ? await request(server, `/api/file/versions/${encodeURIComponent(version)}/raw`, { raw: true }, { path: doc })
+      : await request(server, `/raw/${encodePath(meta.file)}`, { raw: true });
+    fs.writeFileSync(out, content);
+    // Fetching the live file counts as seeing it: the next publish of this
+    // path succeeds unless the file changes again in the meantime.
+    if (!version) remember(server, meta.file, meta.modifiedAt);
+    return output({
+      path: meta.path,
+      file: meta.file,
+      out,
+      bytes: content.length,
+      ...(version ? { version } : { modifiedAt: meta.modifiedAt }),
+      next_step: version
+        ? `Wrote that version to ${out}. Run \`html-comments restore ${meta.path} ${version}\` to make it live again.`
+        : `Merge your changes into ${out}, then run \`html-comments publish ${out} --to ${meta.file}\`.`,
+    });
+  }
+
+  if (command === 'versions') {
+    const doc = args.shift();
+    if (!doc || args.length) throw new Error('usage: html-comments versions <doc>');
+    const result = await request(server, '/api/file/versions', {}, { path: doc });
+    result.count = result.versions.length;
+    result.next_step = result.count
+      ? `Run \`html-comments fetch ${result.path} --version <id> --out <file>\` to inspect one, or \`html-comments restore ${result.path} <id>\` to restore it.`
+      : 'No previous versions are kept for this file.';
+    return output(result);
+  }
+
+  if (command === 'restore') {
+    const [doc, version, ...rest] = args;
+    if (!doc || !version || rest.length) throw new Error('usage: html-comments restore <doc> <version-id>');
+    const result = await request(server, `/api/file/versions/${encodeURIComponent(version)}/restore`, {
+      method: 'POST',
+      headers: { 'X-Upload-Author': encodeURIComponent(DEFAULT_AUTHOR) },
+    }, { path: doc });
+    remember(server, result.file, result.modifiedAt);
+    return output({ document: result, next_step: result.previousVersion ? `Restored. The replaced content is kept as version ${result.previousVersion}.` : 'Restored.' });
   }
 
   if (command === 'updates') {
@@ -280,5 +413,6 @@ async function main() {
 
 main().catch((error) => {
   const validation = !error.code;
-  fail(error.code || 'USAGE_ERROR', error.message, validation ? 'Run `html-comments --help` for command syntax.' : 'Check the server URL and command arguments.', validation ? 2 : 1);
+  const hint = error.hint || (validation ? 'Run `html-comments --help` for command syntax.' : 'Check the server URL and command arguments.');
+  fail(error.code || 'USAGE_ERROR', error.message, hint, validation ? 2 : 1, error.details);
 });

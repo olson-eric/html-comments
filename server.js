@@ -22,6 +22,9 @@ Environment:
   BASE_PATH             Path prefix to mount the app under, e.g. /reviews (default: none)
   UPLOADS_ENABLED       Set to 1 to enable the upload/delete API (default: off, read-only)
   UPLOAD_MAX_BYTES      Max upload size in bytes (default: 20971520 = 20MB)
+  VERSIONS_KEEP         Previous versions kept per file when an upload replaces it (default: 20)
+  NO_CACHE_PATHS        Comma-separated file paths, relative to <html-dir>, that /raw/
+                        serves with no-store headers, e.g. index.html (default: none)
   TRUST_IDENTITY_HEADER Header carrying a verified identity from your auth proxy,
                         e.g. X-Forwarded-Email (default: unset, never trusted)
   REQUIRE_IDENTITY      Set to 1 to reject (401) every request without one valid
@@ -57,6 +60,20 @@ const UPLOAD_MAX_BYTES = (() => {
   const n = parseInt(process.env.UPLOAD_MAX_BYTES, 10);
   return Number.isFinite(n) && n > 0 ? n : 20 * 1024 * 1024;
 })();
+const VERSIONS_KEEP = (() => {
+  const n = parseInt(process.env.VERSIONS_KEEP, 10);
+  return Number.isFinite(n) && n >= 0 ? n : 20;
+})();
+
+// Files /raw/ serves with no-store, for generated pages a browser must never
+// keep, normalized the same way resolveAsset normalizes the requested path.
+const NO_CACHE_PATHS = new Set(
+  String(process.env.NO_CACHE_PATHS || '')
+    .split(',')
+    .map((p) => p.trim())
+    .filter(Boolean)
+    .map((p) => path.posix.normalize(p.replace(/\\/g, '/')))
+);
 
 // Name of a request header carrying a verified identity (e.g.
 // X-Forwarded-Email set by an authenticating reverse proxy). Only trust it
@@ -170,6 +187,23 @@ function authorFrom(req, bodyAuthor) {
   if (REQUIRE_IDENTITY) return identityFor(req);
   const who = identityFor(req) || bodyAuthor;
   return (who || 'Anonymous').toString().slice(0, 80);
+}
+
+// The author recorded on a write's change-feed event. A verified identity
+// wins; without one, the client's self-reported name (a body author, else the
+// percent-encoded X-Author header), so an anonymous deployment can still tell
+// a person from an agent. Never used for ownership or permissions.
+function eventAuthor(req, bodyAuthor) {
+  const identity = identityFor(req);
+  if (identity || REQUIRE_IDENTITY) return identity || undefined;
+  let named = typeof bodyAuthor === 'string' ? bodyAuthor : '';
+  if (!named.trim()) {
+    named = String(req.get('X-Author') || '');
+    try {
+      named = decodeURIComponent(named);
+    } catch {}
+  }
+  return named.trim().slice(0, 80) || undefined;
 }
 
 // Normalized to "" (mounted at /) or "/prefix" with a leading slash and no
@@ -340,8 +374,30 @@ function resolveUploadTarget(relPath) {
 
 function writeFileAtomic(file, buf) {
   const tmp = path.join(path.dirname(file), `.${path.basename(file)}.${process.pid}.tmp`);
-  fs.writeFileSync(tmp, buf);
-  fs.renameSync(tmp, file);
+  try {
+    fs.writeFileSync(tmp, buf);
+    fs.renameSync(tmp, file);
+  } catch (err) {
+    fs.rmSync(tmp, { force: true });
+    throw err;
+  }
+}
+
+// A filesystem error from a write becomes a JSON answer naming the path and
+// the problem, so a client can fix permissions or pick another folder instead
+// of reading Express's HTML error page. Anything else is a real bug.
+const FS_WRITE_ERRORS = {
+  EACCES: 'permission denied: the server process cannot write to this folder',
+  EPERM: 'operation not permitted: the server process cannot write to this folder',
+  EROFS: 'read-only file system: the content directory is mounted read-only',
+  ENOSPC: 'no space left on device',
+  EDQUOT: 'disk quota exceeded',
+};
+
+function sendWriteError(res, err, rel) {
+  const reason = FS_WRITE_ERRORS[err && err.code];
+  if (!reason) throw err;
+  res.status(500).json({ error: `cannot write ${rel}: ${reason} (${err.code})`, code: err.code, path: rel });
 }
 
 function buildTree(absDir, relDir = '', archived = readArchived(), perms = readPerms(), identity = null) {
@@ -446,6 +502,36 @@ function writeJsonAtomic(file, value) {
 
 function writeComments(relPath, data) {
   writeJsonAtomic(commentsFile(relPath), { ...data, path: relPath });
+  pruneAgentJobs(relPath, data);
+}
+
+// Previous versions live beside the comment stores, one directory per file
+// (keyed like comments, by real relative path), so any overwrite, forced or
+// not, can be listed and restored. index.json also records the last write the
+// server made (when, by whom, and from where), which the publish conflict
+// check and its error message use.
+function versionsDir(relPath) {
+  const hash = crypto.createHash('sha1').update(relPath).digest('hex');
+  return path.join(COMMENTS_DIR, 'versions', hash);
+}
+
+function readVersionIndex(relPath) {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(versionsDir(relPath), 'index.json'), 'utf8'));
+  } catch {
+    return { path: relPath, lastWrite: null, versions: [] };
+  }
+}
+
+function writeVersionIndex(relPath, index) {
+  fs.mkdirSync(versionsDir(relPath), { recursive: true });
+  writeJsonAtomic(path.join(versionsDir(relPath), 'index.json'), { ...index, path: relPath });
+}
+
+// The recorded last write describes the file only while its mtime still
+// matches; otherwise something outside the server changed it since.
+function knownLastWrite(index, modifiedAt) {
+  return index.lastWrite && index.lastWrite.modifiedAt === modifiedAt ? index.lastWrite : null;
 }
 
 const HTML_ENTITIES = {
@@ -694,10 +780,13 @@ function leaseExpired(job, now = Date.now()) {
   return !job.lease || Date.parse(job.lease.expiresAt) <= now;
 }
 
+// One agent works a page at a time: a follow-up batch waits until the page's
+// leased batch is acknowledged or its lease expires.
 function leaseAgentJob(identity, leaseSeconds, file = null) {
   const jobs = readAgentQueue();
+  const busy = new Set(jobs.filter((job) => !leaseExpired(job)).map((job) => job.file));
   const index = jobs.findIndex(
-    (job) => (!file || job.file === file) && agentCanReceive(job, identity) && leaseExpired(job)
+    (job) => (!file || job.file === file) && !busy.has(job.file) && agentCanReceive(job, identity)
   );
   if (index === -1) return null;
   const job = jobs[index];
@@ -718,6 +807,9 @@ function agentPrompt(job) {
   return [
     `${job.lease ? 'Review feedback was sent for' : 'Open comments on'} ${job.path} (${job.file}).`,
     'Address each comment below. After making changes, reply to each thread and resolve it through the html-comments API.',
+    ...(job.comments.some((comment) => comment.question)
+      ? ['Comments with "question": true are questions: answer them in a reply and resolve them. Do not edit the document for them.']
+      : []),
     ...(job.lease
       ? [`When finished, acknowledge this job with POST /api/agent/jobs/${job.id}/ack and { "leaseId": "${job.lease.id}" }.`]
       : ['Nothing was queued, so there is no job to acknowledge.']),
@@ -738,6 +830,41 @@ function deliverAgentJob(waiter) {
 
 function wakeAgentWaiters() {
   for (const waiter of [...agentWaiters]) deliverAgentJob(waiter);
+}
+
+// Every comment write passes through here, so a queued snapshot never holds a
+// thread that has since been resolved or deleted, and a job with nothing left
+// to address is dropped even if its agent never acks. A lease is kept: the
+// remaining snapshot is a subset of what the agent already received.
+// A leased batch dropped this way counts as a finished round, so it records
+// the same `completed` event an ack does.
+function pruneAgentJobs(relPath, data) {
+  const open = new Set(activeComments(data).filter((comment) => !comment.resolved).map((comment) => comment.id));
+  const jobs = readAgentQueue();
+  let changed = false;
+  const finished = [];
+  const kept = jobs.filter((job) => {
+    if (job.file !== relPath) return true;
+    const comments = job.comments.filter((comment) => open.has(comment.id));
+    if (comments.length === job.comments.length) return true;
+    changed = true;
+    job.comments = comments;
+    if (!comments.length && job.lease) finished.push(job);
+    return comments.length > 0;
+  });
+  if (!changed) return;
+  writeAgentQueue(kept);
+  for (const job of finished) recordCompleted(job);
+  if (finished.length) wakeAgentWaiters();
+}
+
+function recordCompleted(job, author) {
+  recordEvent('completed', { doc: job.path, rel: job.file }, {
+    author,
+    source: job.source,
+    jobId: job.id,
+    unresolvedCount: job.comments.length,
+  });
 }
 
 function migrateAgentJobs(oldRel, newRel) {
@@ -912,20 +1039,62 @@ function filterDocuments(documents, status) {
   return documents;
 }
 
+// Open threads that no queued or leased batch holds, from anyone, so a
+// router never queues a thread someone else already sent.
+function unsentComments(rel, jobs = readAgentQueue()) {
+  const sent = new Set(jobs.filter((job) => job.file === rel).flatMap((job) => job.comments.map((c) => c.id)));
+  return activeComments(readComments(rel)).filter((comment) => !comment.resolved && !sent.has(comment.id));
+}
+
+// status=unsent with quietFor/maxWait (seconds) lets a stateless cron debounce:
+// a page is ready once its unsent threads have been quiet for quietFor, or its
+// oldest unsent thread has waited maxWait, whichever comes first.
+function unsentDocuments(documents, quietFor, maxWait, now = Date.now()) {
+  const jobs = readAgentQueue();
+  const ready = [];
+  for (const doc of documents) {
+    if (!doc.openCount) continue;
+    const unsent = unsentComments(doc.file, jobs);
+    if (!unsent.length) continue;
+    const created = unsent.map((comment) => comment.createdAt).sort();
+    const firstUnsentAt = created[0];
+    const unsentActivityAt = latestTimestamp(unsent);
+    const quiet = quietFor === null || now - Date.parse(unsentActivityAt) >= quietFor * 1000;
+    const overdue = maxWait !== null && now - Date.parse(firstUnsentAt) >= maxWait * 1000;
+    if (quiet || overdue) ready.push({ ...doc, unsentCount: unsent.length, firstUnsentAt, unsentActivityAt });
+  }
+  return ready.sort((a, b) => a.firstUnsentAt.localeCompare(b.firstUnsentAt));
+}
+
+function secondsParam(value) {
+  if (value === undefined) return null;
+  const n = Number(value);
+  return Number.isFinite(n) && n >= 0 ? n : undefined;
+}
+
 // Flat, bounded discovery is easier for agents than recursively walking the
 // UI-oriented tree. Defaults to the review inbox: documents needing action.
 router.get('/api/documents', (req, res) => {
   const requestedStatus = req.query.status || 'open';
-  if (!['all', 'open', 'resolved', 'uncommented'].includes(requestedStatus)) {
-    return res.status(400).json({ error: 'status must be one of open, resolved, uncommented, all' });
+  if (!['all', 'open', 'resolved', 'uncommented', 'unsent'].includes(requestedStatus)) {
+    return res.status(400).json({ error: 'status must be one of open, unsent, resolved, uncommented, all' });
   }
   const status = requestedStatus;
+  const quietFor = secondsParam(req.query.quietFor);
+  const maxWait = secondsParam(req.query.maxWait);
+  if (quietFor === undefined || maxWait === undefined) {
+    return res.status(400).json({ error: 'quietFor and maxWait must be non-negative numbers of seconds' });
+  }
+  if ((quietFor !== null || maxWait !== null) && status !== 'unsent') {
+    return res.status(400).json({ error: 'quietFor and maxWait only apply to status=unsent' });
+  }
   const requestedLimit = Number(req.query.limit);
   if (req.query.limit !== undefined && (!Number.isFinite(requestedLimit) || requestedLimit < 1)) {
     return res.status(400).json({ error: 'limit must be a positive number' });
   }
   const limit = Number.isFinite(requestedLimit) ? Math.max(1, Math.min(200, Math.floor(requestedLimit))) : 50;
-  const matching = filterDocuments(visibleDocuments(identityFor(req)), status);
+  const documents = visibleDocuments(identityFor(req));
+  const matching = status === 'unsent' ? unsentDocuments(documents, quietFor, maxWait) : filterDocuments(documents, status);
   res.json({
     count: matching.length,
     status,
@@ -1019,13 +1188,19 @@ router.post('/api/agent/jobs/:jobId/ack', (req, res) => {
   const leaseId = typeof req.body?.leaseId === 'string' ? req.body.leaseId : '';
   if (!leaseId) return res.status(400).json({ error: 'leaseId is required' });
   const jobs = readAgentQueue();
-  const index = jobs.findIndex((job) => job.id === req.params.jobId && agentCanReceive(job, identity));
-  if (index === -1) return res.status(404).json({ error: 'job not found' });
+  const index = jobs.findIndex((job) => job.id === req.params.jobId);
+  // Resolving or deleting a job's last comment removes the job, so an agent
+  // that resolves everything before acking finds nothing left to remove.
+  if (index === -1) return res.json({ acknowledged: true, id: req.params.jobId, alreadyRemoved: true });
   const job = jobs[index];
+  if (!agentCanReceive(job, identity)) return res.status(404).json({ error: 'job not found' });
   if (!job.lease || job.lease.id !== leaseId) return res.status(409).json({ error: 'lease does not match' });
   if (leaseExpired(job)) return res.status(409).json({ error: 'lease expired; poll again before acknowledging' });
   jobs.splice(index, 1);
   writeAgentQueue(jobs);
+  recordCompleted(job, eventAuthor(req));
+  // The page is free again, so a follow-up batch can go out.
+  wakeAgentWaiters();
   res.json({ acknowledged: true, id: job.id, path: job.path });
 });
 
@@ -1034,48 +1209,82 @@ router.get('/api/agent/status', (req, res) => {
   if (!f) return res.status(404).json({ error: 'not found' });
   if (!requireReadable(req, res, f.rel)) return;
   const identity = identityFor(req);
-  const queued = readAgentQueue().filter((job) => job.file === f.rel && agentCanReceive(job, identity)).length;
+  const jobs = readAgentQueue();
+  const queued = jobs.filter((job) => job.file === f.rel && agentCanReceive(job, identity)).length;
   const waiting = [...agentWaiters].some((waiter) => normIdentity(waiter.identity) === normIdentity(identity));
-  res.json({ path: f.doc, file: f.rel, queued, agentWaiting: waiting });
+  const unsent = unsentComments(f.rel, jobs).length;
+  // Lets the viewer count unsent comments as they are added, between polls.
+  const sentCommentIds = [...new Set(jobs.filter((job) => job.file === f.rel).flatMap((job) => job.comments.map((c) => c.id)))];
+  res.json({ path: f.doc, file: f.rel, queued, unsent, sentCommentIds, agentWaiting: waiting });
 });
 
 // Snapshot all currently open threads into one durable job. Comments can keep
 // arriving afterward; the reviewer decides when to send the next batch.
+// While an agent holds a lease on the page, its batch is left alone and the
+// threads it was not handed (new, or changed since) go into one follow-up
+// job instead. Every new or changed batch records a `queued` event, so a
+// router can dispatch on the reviewer's send rather than on each comment.
 router.post('/api/agent/queue', (req, res) => {
   const f = resolveFile(req.query.path);
   if (!f) return res.status(404).json({ error: 'not found' });
   if (!requireReadable(req, res, f.rel)) return;
+  const rawSource = (req.body || {}).source;
+  if (rawSource !== undefined && typeof rawSource !== 'string') {
+    return res.status(400).json({ error: 'source must be a string' });
+  }
+  // Who asked, e.g. "viewer", "cli" or a router's own name, so consumers of
+  // the change feed can tell a reviewer's batch from an automated one.
+  const source = (rawSource || '').trim().slice(0, 40) || undefined;
   const comments = activeComments(readComments(f.rel)).filter((comment) => !comment.resolved);
   if (!comments.length) return res.status(400).json({ error: 'no open comments to send' });
-  const jobs = readAgentQueue();
+  let jobs = readAgentQueue();
   const requestedBy = identityFor(req) || undefined;
-  const existing = jobs.find(
+  const mine = jobs.filter(
     (job) => job.file === f.rel && normIdentity(job.requestedBy) === normIdentity(requestedBy)
   );
-  if (existing) {
-    if (JSON.stringify(existing.comments) !== JSON.stringify(comments)) {
-      existing.comments = comments;
-      // A changed snapshot supersedes any copy already handed out. Revoking
-      // its lease ensures the stale worker cannot ack away the new feedback.
-      delete existing.lease;
-      writeAgentQueue(jobs);
-      wakeAgentWaiters();
-    }
-    return res.json({ id: existing.id, path: existing.path, commentCount: comments.length, deduplicated: true });
+  const inFlight = mine.filter((job) => !leaseExpired(job));
+  const handedOut = new Map(inFlight.flatMap((job) => job.comments.map((c) => [c.id, JSON.stringify(c)])));
+  const batch = comments.filter((comment) => handedOut.get(comment.id) !== JSON.stringify(comment));
+  // Unleased batches (including expired leases) merge into the oldest one.
+  const [pending, ...superseded] = mine.filter((job) => leaseExpired(job));
+  const existing = pending || inFlight[0];
+  const unchanged = pending && !superseded.length && JSON.stringify(pending.comments) === JSON.stringify(batch);
+  if (existing && (!batch.length || unchanged)) {
+    return res.json({
+      id: existing.id,
+      path: existing.path,
+      commentCount: existing.comments.length,
+      source: existing.source,
+      deduplicated: true,
+    });
   }
-  const job = {
-    id: newId(),
-    createdAt: new Date().toISOString(),
-    requestedBy,
-    path: f.doc,
-    file: f.rel,
-    comments,
-  };
-  jobs.push(job);
+  jobs = jobs.filter((job) => !superseded.includes(job));
+  let job = pending;
+  if (job) {
+    job.comments = batch;
+    delete job.lease;
+  } else {
+    job = { id: newId(), createdAt: new Date().toISOString(), requestedBy, source, path: f.doc, file: f.rel, comments: batch };
+    jobs.push(job);
+  }
   writeAgentQueue(jobs);
-  recordEvent('queued', f, { author: job.requestedBy, commentCount: comments.length, jobId: job.id });
+  recordEvent('queued', f, {
+    author: eventAuthor(req),
+    source,
+    commentCount: batch.length,
+    commentIds: batch.map((comment) => comment.id),
+    jobId: job.id,
+    ...(job === pending ? { updated: true } : {}),
+    ...(inFlight.length ? { followsJobId: inFlight[0].id } : {}),
+  });
   wakeAgentWaiters();
-  res.json({ id: job.id, path: job.path, commentCount: comments.length });
+  res.json({
+    id: job.id,
+    path: job.path,
+    commentCount: batch.length,
+    source: job.source,
+    ...(job === pending ? { deduplicated: true } : {}),
+  });
 });
 
 router.get('/api/file', (req, res) => {
@@ -1170,8 +1379,9 @@ router.post('/api/file/comments', (req, res) => {
   const f = resolveFile(req.query.path);
   if (!f) return res.status(404).json({ error: 'not found' });
   if (!requireReadable(req, res, f.rel)) return;
-  const { anchor, text, author } = req.body || {};
+  const { anchor, text, author, question } = req.body || {};
   if (!anchor || typeof anchor !== 'object') return res.status(400).json({ error: 'anchor required' });
+  if (question !== undefined && typeof question !== 'boolean') return res.status(400).json({ error: 'question must be a boolean' });
   const stored = normalizeAnchor(anchor, f.kind);
   if (!stored) {
     return res.status(400).json({
@@ -1187,6 +1397,8 @@ router.post('/api/file/comments', (req, res) => {
     anchor: stored,
     text,
     author: authorFrom(req, author),
+    // A question asks the agent for an answer in a reply, not an edit.
+    ...(question ? { question: true } : {}),
     resolved: false,
     createdAt: new Date().toISOString(),
     replies: [],
@@ -1196,6 +1408,13 @@ router.post('/api/file/comments', (req, res) => {
   recordEvent('created', f, { commentId: comment.id, author: comment.author });
   res.json(comment);
 });
+
+// resolvedBy decides whether a later reply reopens the thread.
+function markResolved(comment, resolved, by = null) {
+  comment.resolved = resolved;
+  if (resolved && by) comment.resolvedBy = by;
+  else delete comment.resolvedBy;
+}
 
 router.post('/api/file/comments/:cid/replies', (req, res) => {
   const f = resolveFile(req.query.path);
@@ -1214,10 +1433,17 @@ router.post('/api/file/comments/:cid/replies', (req, res) => {
   };
   comment.replies.push(reply);
   const wasResolved = comment.resolved;
-  comment.resolved = false;
+  // A follow-up from whoever resolved the thread (an agent noting one more
+  // change) leaves it resolved; anyone else's reply reopens it. `reopen`
+  // overrides either way. Threads resolved before resolvedBy was recorded
+  // keep the old behavior: any reply reopens them.
+  const reopen = typeof req.body.reopen === 'boolean'
+    ? req.body.reopen
+    : !comment.resolvedBy || comment.resolvedBy !== reply.author;
+  if (reopen) markResolved(comment, false);
   writeComments(f.rel, data);
   recordEvent('replied', f, { commentId: comment.id, author: reply.author });
-  if (wasResolved) recordEvent('unresolved', f, { commentId: comment.id, author: reply.author });
+  if (wasResolved && reopen) recordEvent('unresolved', f, { commentId: comment.id, author: reply.author });
   res.json(reply);
 });
 
@@ -1241,7 +1467,7 @@ router.post('/api/file/comments/:cid/complete', (req, res) => {
   };
   comment.replies.push(reply);
   const wasResolved = comment.resolved;
-  comment.resolved = true;
+  if (!wasResolved) markResolved(comment, true, reply.author);
   writeComments(f.rel, data);
   recordEvent('replied', f, { commentId: comment.id, author: reply.author });
   if (!wasResolved) recordEvent('resolved', f, { commentId: comment.id, author: reply.author });
@@ -1277,7 +1503,9 @@ router.patch('/api/file/comments/:cid', (req, res) => {
   const restoring = req.body.deleted === false && !!comment.deletedAt;
   if (comment.deletedAt && !restoring) return res.status(404).json({ error: 'comment not found' });
   const wasResolved = comment.resolved;
-  if (typeof req.body.resolved === 'boolean') comment.resolved = req.body.resolved;
+  if (typeof req.body.resolved === 'boolean' && req.body.resolved !== wasResolved) {
+    markResolved(comment, req.body.resolved, identityFor(req));
+  }
   if (typeof req.body.text === 'string') comment.text = req.body.text;
   let reattached = false;
   if (restoring) {
@@ -1296,14 +1524,14 @@ router.patch('/api/file/comments/:cid', (req, res) => {
   if (comment.resolved !== wasResolved) {
     recordEvent(comment.resolved ? 'resolved' : 'unresolved', f, {
       commentId: comment.id,
-      author: identityFor(req) || undefined,
+      author: eventAuthor(req),
     });
   }
   if (reattached) {
-    recordEvent('reattached', f, { commentId: comment.id, author: identityFor(req) || undefined });
+    recordEvent('reattached', f, { commentId: comment.id, author: eventAuthor(req) });
   }
   if (restoring) {
-    recordEvent('restored', f, { commentId: comment.id, author: identityFor(req) || undefined });
+    recordEvent('restored', f, { commentId: comment.id, author: eventAuthor(req) });
   }
   res.json(comment);
 });
@@ -1319,7 +1547,7 @@ router.delete('/api/file/comments/:cid', (req, res) => {
   const deletedBy = identityFor(req);
   if (deletedBy) removed.deletedBy = deletedBy;
   writeComments(f.rel, data);
-  recordEvent('deleted', f, { commentId: removed.id, author: deletedBy || undefined });
+  recordEvent('deleted', f, { commentId: removed.id, author: eventAuthor(req) });
   res.json({ ok: true, comment: removed });
 });
 
@@ -1412,53 +1640,194 @@ router.put(
     if (!requireMutable(req, res, target.rel)) return;
     const body = Buffer.isBuffer(req.body) ? req.body : Buffer.from(req.body || '');
     if (!body.length) return res.status(400).json({ error: 'empty body' });
-    const updated = fs.existsSync(target.abs);
-    const expectedModifiedAt = String(req.get('X-Document-Modified-At') || '').trim();
-    if (expectedModifiedAt && updated) {
+    const source = uploadSource(req);
+    if (fs.existsSync(target.abs)) {
       const currentModifiedAt = fs.statSync(target.abs).mtime.toISOString();
-      if (expectedModifiedAt !== currentModifiedAt) {
+      const lastWrite = knownLastWrite(readVersionIndex(target.rel), currentModifiedAt);
+      const expectedModifiedAt = String(req.get('X-Document-Modified-At') || '').trim();
+      const force = /^(1|true|yes)$/i.test(String(req.get('X-Upload-Force') || ''));
+      // A CLI publisher with no record of this path (a fresh machine, or its
+      // first publish over an existing page) must not replace an in-viewer edit.
+      const unseenEdit = !expectedModifiedAt && !force && source === 'cli' && lastWrite?.source === 'editor';
+      if ((expectedModifiedAt && expectedModifiedAt !== currentModifiedAt) || unseenEdit) {
         return res.status(409).json({
-          error: 'document changed since editing began',
+          error: unseenEdit ? 'document was edited in the viewer since this publisher last wrote it' : 'document changed since editing began',
+          path: docPathFor(target.rel),
+          file: target.rel,
           modifiedAt: currentModifiedAt,
+          lastWrite,
+          rawUrl: `${BASE_PATH}/raw/${encodePath(target.rel)}`,
         });
       }
     }
-    fs.mkdirSync(path.dirname(target.abs), { recursive: true });
-    writeFileAtomic(target.abs, body);
-    const published = resolveFile(target.rel);
-    const anchorOutcomes = published ? reanchorComments(published) : { rewritten: 0, orphaned: 0, fuzzy: 0 };
-    // First identified upload of a path claims ownership at the configured
-    // default visibility; an existing entry is never re-stamped.
-    const identity = identityFor(req);
-    let visibility = 'everyone';
-    {
-      const perms = readPerms();
-      if (identity && !perms[target.rel]) {
-        perms[target.rel] = { owner: identity, visibility: DEFAULT_VISIBILITY };
-        writePerms(perms);
-      }
-      if (perms[target.rel]) visibility = perms[target.rel].visibility;
-    }
-    audit(req, updated ? 'update' : 'upload', `${target.rel} ${body.length}b`);
-    const doc = docPathFor(target.rel);
-    recordEvent('uploaded', { doc, rel: target.rel }, {
-      author: identity || undefined,
-      bytes: body.length,
-      updated,
-    });
-    if (anchorOutcomes.rewritten) {
-      recordEvent('anchors_rewritten', { doc, rel: target.rel }, {
-        count: anchorOutcomes.rewritten,
-        fuzzy: anchorOutcomes.fuzzy,
-      });
-    }
-    if (anchorOutcomes.orphaned) {
-      recordEvent('anchors_orphaned', { doc, rel: target.rel }, { count: anchorOutcomes.orphaned });
-    }
-    const modifiedAt = fs.statSync(target.abs).mtime.toISOString();
-    res.json({ path: doc, file: target.rel, bytes: body.length, updated, visibility, modifiedAt });
+    const result = publishFile(req, res, target, body, source);
+    if (result) res.json(result);
   }
 );
+
+const UPLOAD_SOURCES = new Set(['editor', 'cli', 'upload']);
+
+// Where a write came from, as the client declares it: the viewer's editor,
+// the CLI, or anything else (the Upload button, curl). Not a security
+// boundary, only a label for the change feed and conflict messages.
+function uploadSource(req) {
+  const value = String(req.get('X-Upload-Source') || '').trim().toLowerCase();
+  return UPLOAD_SOURCES.has(value) ? value : 'upload';
+}
+
+// Like authorFrom: a verified identity wins; otherwise the client's own name
+// (URI-encoded, since header values are Latin-1 only), so anonymous
+// deployments can still tell who overwrote what.
+function uploadAuthor(req) {
+  const identity = identityFor(req);
+  if (identity || REQUIRE_IDENTITY) return identity || null;
+  let claimed = '';
+  try {
+    claimed = decodeURIComponent(String(req.get('X-Upload-Author') || ''));
+  } catch {}
+  return claimed.trim().slice(0, 80) || null;
+}
+
+// Write body to target, first copying any file it replaces into the version
+// store. Shared by uploads and version restores. Sends the error and returns
+// null when a write fails.
+function publishFile(req, res, target, body, source) {
+  const updated = fs.existsSync(target.abs);
+  const author = uploadAuthor(req);
+  const index = readVersionIndex(target.rel);
+  let version = null;
+  if (updated && VERSIONS_KEEP) {
+    try {
+      const stat = fs.statSync(target.abs);
+      const modifiedAt = stat.mtime.toISOString();
+      const prior = knownLastWrite(index, modifiedAt);
+      const id = newId();
+      version = {
+        id,
+        file: id + path.extname(target.rel),
+        modifiedAt,
+        bytes: stat.size,
+        source: prior?.source || null,
+        author: prior?.author || null,
+        replacedAt: new Date().toISOString(),
+        replacedBy: { source, author },
+      };
+      fs.mkdirSync(versionsDir(target.rel), { recursive: true });
+      fs.copyFileSync(target.abs, path.join(versionsDir(target.rel), version.file));
+    } catch (err) {
+      sendWriteError(res, err, `the version history of ${target.rel} (in the comments directory)`);
+      return null;
+    }
+  }
+  try {
+    fs.mkdirSync(path.dirname(target.abs), { recursive: true });
+    writeFileAtomic(target.abs, body);
+  } catch (err) {
+    if (version) fs.rmSync(path.join(versionsDir(target.rel), version.file), { force: true });
+    sendWriteError(res, err, target.rel);
+    return null;
+  }
+  const modifiedAt = fs.statSync(target.abs).mtime.toISOString();
+  if (version) index.versions.push(version);
+  // Oldest first; trimmed only after the new content is safely written.
+  for (const old of index.versions.splice(0, Math.max(0, index.versions.length - VERSIONS_KEEP))) {
+    fs.rmSync(path.join(versionsDir(target.rel), old.file), { force: true });
+  }
+  index.lastWrite = { at: new Date().toISOString(), modifiedAt, source, author };
+  try {
+    writeVersionIndex(target.rel, index);
+  } catch (e) {
+    if (LOG_COUNTS) countError('version_index_write');
+    else console.error(`[versions] failed to record ${target.rel}: ${e.message}`);
+  }
+  const published = resolveFile(target.rel);
+  const anchorOutcomes = published ? reanchorComments(published) : { rewritten: 0, orphaned: 0, fuzzy: 0 };
+  // First identified upload of a path claims ownership at the configured
+  // default visibility; an existing entry is never re-stamped.
+  const identity = identityFor(req);
+  let visibility = 'everyone';
+  {
+    const perms = readPerms();
+    if (identity && !perms[target.rel]) {
+      perms[target.rel] = { owner: identity, visibility: DEFAULT_VISIBILITY };
+      writePerms(perms);
+    }
+    if (perms[target.rel]) visibility = perms[target.rel].visibility;
+  }
+  audit(req, updated ? 'update' : 'upload', `${target.rel} ${body.length}b source=${source}`);
+  const doc = docPathFor(target.rel);
+  recordEvent('uploaded', { doc, rel: target.rel }, {
+    author: author || undefined,
+    source,
+    bytes: body.length,
+    updated,
+    previousVersion: version ? version.id : undefined,
+  });
+  if (anchorOutcomes.rewritten) {
+    recordEvent('anchors_rewritten', { doc, rel: target.rel }, {
+      count: anchorOutcomes.rewritten,
+      fuzzy: anchorOutcomes.fuzzy,
+    });
+  }
+  if (anchorOutcomes.orphaned) {
+    recordEvent('anchors_orphaned', { doc, rel: target.rel }, { count: anchorOutcomes.orphaned });
+  }
+  return {
+    path: doc,
+    file: target.rel,
+    bytes: body.length,
+    updated,
+    visibility,
+    modifiedAt,
+    source,
+    previousVersion: version ? version.id : null,
+  };
+}
+
+// Versions a file's uploads replaced, newest first, with the last recorded
+// write. Readable by anyone who can read the document.
+router.get('/api/file/versions', (req, res) => {
+  const f = resolveFile(req.query.path);
+  if (!f) return res.status(404).json({ error: 'not found' });
+  if (!requireReadable(req, res, f.rel)) return;
+  const index = readVersionIndex(f.rel);
+  const modifiedAt = fs.statSync(f.abs).mtime.toISOString();
+  res.json({
+    path: f.doc,
+    file: f.rel,
+    modifiedAt,
+    lastWrite: knownLastWrite(index, modifiedAt),
+    versions: [...index.versions].reverse().map(({ file, ...version }) => version),
+  });
+});
+
+function findVersion(f, id) {
+  const version = readVersionIndex(f.rel).versions.find((v) => v.id === id);
+  if (!version) return null;
+  const abs = path.join(versionsDir(f.rel), version.file);
+  return fs.existsSync(abs) ? { ...version, abs } : null;
+}
+
+router.get('/api/file/versions/:vid/raw', (req, res) => {
+  const f = resolveFile(req.query.path);
+  if (!f) return res.status(404).json({ error: 'not found' });
+  if (!requireReadable(req, res, f.rel)) return;
+  const version = findVersion(f, req.params.vid);
+  if (!version) return res.status(404).json({ error: 'version not found' });
+  res.type(path.extname(f.rel)).send(fs.readFileSync(version.abs));
+});
+
+// Restoring is itself an upload: the current content becomes a version too,
+// so a restore can be undone the same way.
+router.post('/api/file/versions/:vid/restore', requireUploads, (req, res) => {
+  const f = resolveFile(req.query.path);
+  if (!f) return res.status(404).json({ error: 'not found' });
+  if (!requireMutable(req, res, f.rel)) return;
+  const version = findVersion(f, req.params.vid);
+  if (!version) return res.status(404).json({ error: 'version not found' });
+  const result = publishFile(req, res, f, fs.readFileSync(version.abs), 'restore');
+  if (result) res.json({ ...result, restored: version.id });
+});
 
 // Deleting a file keeps its comment store: re-uploading the same path
 // restores the threads.
@@ -1470,7 +1839,7 @@ router.delete(/^\/api\/upload\/(.+)$/, requireUploads, (req, res) => {
   if (!requireMutable(req, res, f.rel)) return;
   fs.unlinkSync(f.abs);
   audit(req, 'delete', f.rel);
-  recordEvent('removed', f, { author: identityFor(req) || undefined });
+  recordEvent('removed', f, { author: eventAuthor(req) });
   res.json({ ok: true, path: f.doc, file: f.rel });
 });
 
@@ -1526,7 +1895,7 @@ router.post('/api/move', requireUploads, (req, res) => {
   if (typeof from !== 'string' || typeof to !== 'string' || !from || !to) {
     return res.status(400).json({ error: 'from and to required' });
   }
-  const who = identityFor(req) || undefined;
+  const who = eventAuthor(req);
   const archived = readArchived();
   const perms = readPerms();
 
@@ -1600,7 +1969,7 @@ router.post('/api/archive', requireUploads, (req, res) => {
   else archived.delete(f.rel);
   writeArchived(archived);
   audit(req, flag ? 'archive' : 'unarchive', f.rel);
-  recordEvent(flag ? 'archived' : 'unarchived', f, { author: identityFor(req) || undefined });
+  recordEvent(flag ? 'archived' : 'unarchived', f, { author: eventAuthor(req) });
   res.json({ path: f.doc, file: f.rel, archived: flag });
 });
 
@@ -1617,6 +1986,12 @@ router.get(/^\/raw\/(.+)$/, (req, res, next) => {
   // no permissions; anything that IS a doc kind gets the same gate as the
   // rest of the API so restricted pages can't be fetched by real filename.
   if (fileKind(f.rel) && !canRead(req, f.rel)) return res.status(404).send('not found');
+  // sendFile keeps a Cache-Control that is already set.
+  if (NO_CACHE_PATHS.has(f.rel)) {
+    res.set('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    res.set('Pragma', 'no-cache');
+    res.set('Expires', '0');
+  }
   if (LOG_COUNTS) return sendFileCounted(req, res, next, f.abs, req.query.download === '1' ? path.basename(f.rel) : null);
   if (req.query.download === '1') return res.download(f.abs, path.basename(f.rel));
   res.sendFile(f.abs);
