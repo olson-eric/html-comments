@@ -141,7 +141,8 @@ function help() {
     commands: {
       'html-comments': 'Show documents needing attention and queued feedback',
       'html-comments serve [dir]': 'Start the review server',
-      'html-comments list [--status open|resolved|uncommented|all]': 'List documents',
+      'html-comments list [--status open|unsent|resolved|uncommented|all]': 'List documents',
+      'html-comments list --status unsent [--quiet-for seconds] [--max-wait seconds]': 'List pages whose open comments are not queued yet and have gone quiet, or have waited too long; for routers on a cron',
       'html-comments show <doc> [--content]': 'Show a document and its threads, optionally including rendered HTML',
       'html-comments queue': 'Non-destructively list queued feedback',
       'html-comments queue <doc> [--source name]': 'Queue a document\'s open comments for an agent, recording who queued them (default source: cli)',
@@ -206,8 +207,10 @@ async function main() {
   if (command === 'list') {
     const status = takeOption(args, '--status', 'open');
     const limit = takeOption(args, '--limit', '50');
+    const quietFor = takeOption(args, '--quiet-for', undefined);
+    const maxWait = takeOption(args, '--max-wait', undefined);
     if (args.length) throw new Error(`unknown argument: ${args[0]}`);
-    const result = await request(server, '/api/documents', {}, { status, limit });
+    const result = await request(server, '/api/documents', {}, { status, limit, quietFor, maxWait });
     result.next_step = result.count
       ? 'Run `html-comments show <doc>` to inspect a document.'
       : `No ${status} documents found.`;
@@ -262,16 +265,19 @@ async function main() {
         lease: leaseValue,
       });
       // The structured review is sufficient; omit the server's duplicate prose prompt.
+      const questions = (result?.job || result?.review)?.comments?.some((comment) => comment.question)
+        ? ' Comments with "question": true ask for an answer: reply and resolve without editing the document.'
+        : '';
       if (result?.job) {
         return output({
           review: result.job,
-          next_step: 'Apply each comment, then reply and resolve its thread. Finally run `html-comments ack <job-id> <lease-id>`.',
+          next_step: 'Apply each comment, then reply and resolve its thread. Finally run `html-comments ack <job-id> <lease-id>`.' + questions,
         });
       }
       if (result?.review) {
         return output({
           review: result.review,
-          next_step: 'Apply each comment, then reply and resolve its thread. Nothing was queued, so there is nothing to ack.',
+          next_step: 'Apply each comment, then reply and resolve its thread. Nothing was queued, so there is nothing to ack.' + questions,
         });
       }
     }
