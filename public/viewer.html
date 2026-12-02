@@ -156,9 +156,10 @@
             <textarea placeholder="Add a comment… (markdown supported)" rows="3"></textarea>
             <div class="markdown-preview" hidden></div>
             <div class="composer-actions">
-              <label class="composer-question" title="The agent answers in a reply instead of editing the document">
-                <input type="checkbox" data-field="question" /> Question
-              </label>
+              <span class="composer-question">
+                <label><input type="checkbox" data-field="question" aria-describedby="question-help" /> Question</label>
+                <span class="help-tip" tabindex="0" aria-label="What does Question do?">?<span class="help-tip-text" id="question-help" role="tooltip">Ask for an answer instead of a change. The agent replies in the thread and doesn’t edit the document.</span></span>
+              </span>
               <button data-action="cancel" class="secondary">Cancel</button>
               <button data-action="save">Comment</button>
             </div>
