@@ -4,6 +4,8 @@ Point this service at a directory of `.html`, `.md`, `.json`, `.jsonl`, PDF, and
 
 Built for reviewing artifacts produced by coding agents — design docs, feature mockups, workflow diagrams, UI screenshots, etc.
 
+![A markdown design doc open in the viewer, with highlighted passages and their comment threads in the sidebar, and a new comment being written on a table cell](docs/screenshots/text-comments.png)
+
 Supported file kinds:
 
 - **HTML** (`.html`, `.htm`) — rendered as-is in a sandboxed iframe.
@@ -15,13 +17,19 @@ Supported file kinds:
 
 ## Quick start
 
+html-comments isn't published to npm; run it from a clone. It needs Node.js 22 or newer.
+
 ```bash
 git clone https://github.com/olson-eric/html-comments
 cd html-comments && npm install
-npx html-comments serve /path/to/your/html
+npm start -- /path/to/your/files
 ```
 
+With no directory, it serves the sample `html/` folder in this repo. Prefer Docker? See [Deployment](#deployment).
+
 Then open `http://localhost:4747` and you'll see a file tree. Click a file to open it in the viewer, select text or drag a box on an image/PDF page, and leave comments.
+
+![The file browser: folders expanded, each file with its kind icon, last activity, and a badge counting open comments](docs/screenshots/file-browser.png)
 
 In the viewer, the comment sidebar's **Sort** menu orders threads by document order, newest first, oldest first, or latest activity (newest comment or reply). Your choice is remembered.
 
@@ -45,8 +53,6 @@ A viewer URL can point inside the document with a fragment:
 
 To host the app under a URL prefix (e.g. behind a shared cloud gateway or an S3-backed deployment where each project mounts at its own subpath), set `BASE_PATH=/some/prefix` — every page, API route, and asset is served under it, and the frontend uses only relative URLs so links keep working wherever the app is mounted.
 
-Comments are stored in `<html-dir>/.html-comments/` (one JSON file per page, hashed by relative path). Override with `COMMENTS_DIR=…` if you want them somewhere else.
-
 ## Publishing from the browser
 
 With `UPLOADS_ENABLED=1`, the file browser grows an **Upload** button: pick or drag in `.html`/`.md`/`.json`/`.jsonl`/`.pdf`/image files (multi-select works), choose a destination folder, optionally edit each filename, and they're published instantly — made an artifact in Claude and want comments on it? Download it and upload it here, then share the link. Uploading to an existing name updates that page in place: the link and every comment thread stay put, so this is also how you ship a revision. The UI confirms before replacing files.
@@ -59,7 +65,7 @@ When `TRUST_IDENTITY_HEADER` is configured, the destination is prefilled with yo
 
 Hovering a row in the file tree shows two more actions: **rename/move** (✎ — opens an in-app path editor; old links redirect to the new location and comments come along) and **archive** (🗄 — hides the file behind a "Show archived" toggle without touching its link or comments; unarchive puts it back).
 
-Every viewer also has an **Export** menu. **Raw file** downloads the original artifact unchanged; **PDF…** opens the artifact's rendered view and the browser print dialog, where you can choose **Save as PDF**. Both options work for HTML, Markdown, JSON/JSONL, and image artifacts.
+Every viewer also has an **Export** menu. **Raw file** downloads the original artifact unchanged; **PDF…** opens the artifact's rendered view and the browser print dialog, where you can choose **Save as PDF**; **Copy agent instructions** copies CLI steps for handing the page's comments to an agent (see [Push feedback to a waiting agent](#push-feedback-to-a-waiting-agent)).
 
 ## Sharing
 
@@ -91,6 +97,8 @@ document dark (it inverts the document and re-inverts images/media so they keep
 their original colors). It's a heuristic — pages that already have a dark theme
 usually look best with it left off.
 
+![The viewer in dark mode with Dark page turned on](docs/screenshots/dark-mode.png)
+
 ## How comments are anchored
 
 **HTML, markdown, JSON, and JSONL** comments are anchored to a character range in the rendered page's plain text (computed by walking text nodes in document order). We also store:
@@ -106,19 +114,23 @@ When a document is republished, the server re-anchors each thread against the ne
 { "type": "region", "x": 0.12, "y": 0.4, "w": 0.25, "h": 0.1, "imageWidth": 1440, "imageHeight": 900 }
 ```
 
+![Two region comments drawn on a checkout mockup screenshot, with their threads in the sidebar](docs/screenshots/image-comments.png)
+
 `x`/`y` are the top-left corner and `w`/`h` the size, all in `0..1` of the image dimensions — so regions stay attached when the image is displayed at any scale, and survive re-exports of the same screenshot at a different resolution. `imageWidth`/`imageHeight` record the image's pixel size at comment time, so an agent can convert to pixel coordinates (`px = x * imageWidth`) and detect when the underlying image's aspect ratio has changed.
 
 For an image inline in HTML, the anchor also includes `imageSrc`, `imageIndex`, and `imageOccurrence`, which let the viewer find the same `<img>` when the artifact is reopened or surrounding markup changes.
 
 **PDF** comments use the same normalized rectangular coordinates and also store `pageNumber`, `pageWidth`, and `pageHeight`. The page number identifies the rendered page, while the dimensions record its original PDF point size for agents that need to convert the region to page coordinates.
 
-Comments are stored in `<html-dir>/.html-comments/<sha1-of-relpath>.json`, separate from your source files — the served directory is never written to.
+Comments are stored in `<html-dir>/.html-comments/<sha1-of-relpath>.json` (or under `COMMENTS_DIR`), separate from your source files — comments never modify the documents they're on.
 
 ## Agent API
 
 ### Agent CLI
 
-The `html-comments` executable wraps the JSON API in task-oriented commands. Set
+The `html-comments` executable ([`cli.js`](cli.js)) wraps the JSON API in task-oriented commands. Since the
+package isn't published, run it from your clone as `node cli.js …`, or run
+`npm link` once in the clone to put `html-comments` on your PATH. Set
 `HTML_COMMENTS_URL` when the server is not at `http://localhost:4747`; set
 `HTML_COMMENTS_TOKEN` to send a bearer token through an authenticating proxy.
 Replies, and the events written by `publish`, `resolve`, and `queue <doc>`, use
@@ -344,7 +356,7 @@ curl -s "http://localhost:4747/api/updates?since=$SINCE" \
 
 ## Configuration
 
-- `HTML_DIR` (or positional arg) — directory of files to serve. Required to exist.
+- `HTML_DIR` (or positional arg) — directory of files to serve (default `./html`). It must exist.
 - `COMMENTS_DIR` (default `<html-dir>/.html-comments`) — where comment JSON is persisted. If this points at an **empty** store but `<html-dir>/.html-comments` has data — the container images set `COMMENTS_DIR=/comments`, so this is exactly what happens when you move a directory you previously served with bare `node server.js` into Docker — the old store is imported on startup so your comments come along. A non-empty `COMMENTS_DIR` is never touched.
 - `BASE_PATH` (default none) — path prefix to mount the whole app under, e.g. `/reviews`.
 - `PORT` (default `4747`)
