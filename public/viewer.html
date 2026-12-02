@@ -62,6 +62,7 @@
           <div id="export-menu" class="export-menu" role="menu" hidden>
             <a id="export-raw" role="menuitem" download>Raw file</a>
             <button id="export-pdf" type="button" role="menuitem">PDF…</button>
+            <button id="copy-agent-instructions" type="button" role="menuitem">Copy agent instructions</button>
           </div>
         </div>
         <button id="edit-document" class="secondary" type="button" hidden>Edit</button>
@@ -89,20 +90,25 @@
               <span id="editor-status" class="muted" role="status"></span>
             </div>
             <div class="editor-actions">
+              <button id="editor-mode" class="secondary" type="button" aria-pressed="false" title="Edit the raw source, for tables, code blocks, and other markup">Source</button>
               <button id="editor-cancel" class="secondary" type="button">Cancel</button>
               <button id="editor-save" type="button">Save</button>
             </div>
           </div>
-          <div class="editor-panels">
-            <label class="editor-panel editor-source-panel">
-              <span>Source</span>
-              <textarea id="document-source" spellcheck="false" aria-label="Document source"></textarea>
-            </label>
-            <section class="editor-panel editor-preview-panel" aria-label="Rendered preview">
-              <span>Preview</span>
-              <iframe id="editor-preview" sandbox="allow-same-origin" title="Rendered preview"></iframe>
-            </section>
+          <div id="format-bar" class="format-bar" role="toolbar" aria-label="Formatting">
+            <select id="format-block" aria-label="Block type" disabled></select>
+            <span class="format-sep"></span>
+            <button type="button" data-format="bold" aria-label="Bold" title="Bold (Ctrl+B)"><b>B</b></button>
+            <button type="button" data-format="italic" aria-label="Italic" title="Italic (Ctrl+I)"><i>I</i></button>
+            <button type="button" data-format="code" aria-label="Code" title="Code" class="format-code">&lt;/&gt;</button>
+            <button type="button" data-format="link" aria-label="Link" title="Link (Ctrl+K)">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.7 1.7"/><path d="M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7"/></svg>
+            </button>
+            <span id="format-hint" class="format-hint">Click a heading, paragraph, or list item to edit it</span>
           </div>
+          <iframe id="editor-frame" sandbox="allow-same-origin" title="Document editor"></iframe>
+          <textarea id="document-source" spellcheck="false" aria-label="Document source" hidden></textarea>
+          <div id="link-popover" class="link-popover" hidden></div>
         </div>
         <div id="image-stage" class="image-stage" hidden>
           <div class="image-wrap">
@@ -123,16 +129,24 @@
       <aside class="sidebar" id="comment-sidebar" aria-label="Comments">
         <div class="sidebar-header">
           <h2>Comments</h2>
-          <select id="filter">
-            <option value="open">Open</option>
-            <option value="all">All</option>
-            <option value="resolved">Resolved</option>
-            <option value="deleted">Deleted</option>
-          </select>
+          <div class="sidebar-controls">
+            <select id="filter" aria-label="Show">
+              <option value="open">Open</option>
+              <option value="all">All</option>
+              <option value="resolved">Resolved</option>
+              <option value="deleted">Deleted</option>
+            </select>
+            <select id="comment-sort" aria-label="Sort comments">
+              <option value="position">Document order</option>
+              <option value="newest">Newest first</option>
+              <option value="oldest">Oldest first</option>
+              <option value="activity">Latest activity</option>
+            </select>
+          </div>
           <button id="close-comments" class="secondary" type="button" aria-label="Collapse comments" title="Collapse comments">×</button>
         </div>
         <div class="agent-dispatch">
-          <button id="send-to-agent" type="button" disabled>Copy for agent</button>
+          <button id="send-to-agent" type="button" title="Send your new comments to the document's agent as one batch" disabled>Send comments</button>
           <span id="agent-status" class="muted">No open comments</span>
         </div>
         <div id="comments-list" class="comments-list"></div>
@@ -142,7 +156,10 @@
             <textarea placeholder="Add a comment… (markdown supported)" rows="3"></textarea>
             <div class="markdown-preview" hidden></div>
             <div class="composer-actions">
-              <span class="composer-hint">Markdown supported</span>
+              <span class="composer-question">
+                <label><input type="checkbox" data-field="question" aria-describedby="question-help" /> Question</label>
+                <span class="help-tip" tabindex="0" aria-label="What does Question do?">?<span class="help-tip-text" id="question-help" role="tooltip">Ask for an answer instead of a change. The agent replies in the thread and doesn’t edit the document.</span></span>
+              </span>
               <button data-action="cancel" class="secondary">Cancel</button>
               <button data-action="save">Comment</button>
             </div>
@@ -164,6 +181,7 @@
     <script src="theme.js"></script>
     <script src="doc-anchors.js"></script>
     <script src="markdown.js"></script>
+    <script src="rich-edit.js"></script>
     <script src="anchor-resolver.js"></script>
     <script src="viewer-links.js"></script>
     <script src="viewer.js"></script>
