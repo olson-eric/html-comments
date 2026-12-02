@@ -23,7 +23,7 @@ const authorInput = document.getElementById('author');
 const sendToAgentBtn = document.getElementById('send-to-agent');
 const agentStatus = document.getElementById('agent-status');
 // Last /api/agent/status result, plus an error from the last dispatch, if any.
-const agentDispatch = { waiting: false, queued: 0, note: '' };
+const agentDispatch = { waiting: false, queued: 0, sentIds: new Set(), note: '' };
 const nameDialog = document.getElementById('name-dialog');
 const nameForm = document.getElementById('name-form');
 const nameInput = document.getElementById('name-input');
@@ -65,6 +65,14 @@ nameForm.addEventListener('submit', (e) => {
   localStorage.setItem('hc:author', name);
 });
 nameInput.addEventListener('input', () => nameInput.setCustomValidity(''));
+
+// Names the reviewer on writes whose body has no author field, so their
+// change-feed events carry it on deployments without an identity header.
+// Percent-encoded because header values must be Latin-1.
+function authorHeaders() {
+  const name = authorInput.value.trim();
+  return name ? { 'X-Author': encodeURIComponent(name) } : {};
+}
 
 // When the deployment trusts an auth proxy's identity header, the server
 // stamps authorship itself; show the signed-in name and lock the field.
@@ -120,27 +128,68 @@ const editorStage = document.getElementById('editor-stage');
 const editorTitle = document.getElementById('editor-title');
 const editorStatus = document.getElementById('editor-status');
 const editorSource = document.getElementById('document-source');
-const editorPreview = document.getElementById('editor-preview');
+const editorFrame = document.getElementById('editor-frame');
 const editorSave = document.getElementById('editor-save');
 const editorCancel = document.getElementById('editor-cancel');
+const editorModeBtn = document.getElementById('editor-mode');
+const formatBar = document.getElementById('format-bar');
+const formatBlock = document.getElementById('format-block');
+const formatHint = document.getElementById('format-hint');
+const linkPopover = document.getElementById('link-popover');
 let editorOriginal = '';
+// Reading position when the editor opened, restored after a save reloads the frame.
+let editorFrameScroll = null;
 let editorModifiedAt = null;
-let previewTimer = null;
+// Visual editing state. Each editable block in the editor frame carries
+// data-hc-id (its index in richRanges, the source range it came from);
+// blocks split off it with Enter carry data-hc-from with the same index.
+// Only ranges in richDirty are rewritten on save.
+let richBase = '';
+let richRanges = [];
+let richDirty = new Set();
+let richActive = null;
+let richRange = null; // last selection in the frame, restored before a toolbar command
+let richLink = null; // { a, editing } while the caret is in a link
+let sourceMode = false;
+let statusTimer = null;
 
 editDocumentBtn.addEventListener('click', openEditor);
 editorCancel.addEventListener('click', () => closeEditor(true));
 editorSave.addEventListener('click', saveDocument);
-editorSource.addEventListener('input', () => {
-  updateEditorStatus();
-  clearTimeout(previewTimer);
-  previewTimer = setTimeout(renderEditorPreview, 120);
-});
+editorModeBtn.addEventListener('click', toggleSourceMode);
+editorSource.addEventListener('input', updateEditorStatus);
 editorSource.addEventListener('keydown', (e) => {
   if (e.key === 'Tab') {
     e.preventDefault();
     const start = editorSource.selectionStart;
     editorSource.setRangeText('  ', start, editorSource.selectionEnd, 'end');
     editorSource.dispatchEvent(new Event('input'));
+  }
+});
+formatBar.addEventListener('mousedown', (e) => {
+  // Keep the selection in the document when a format button is pressed.
+  if (e.target.closest('button')) e.preventDefault();
+});
+formatBar.addEventListener('click', (e) => {
+  const btn = e.target.closest('button[data-format]');
+  if (btn) applyFormat(btn.dataset.format);
+});
+formatBlock.addEventListener('change', () => retypeBlock(formatBlock.value));
+linkPopover.addEventListener('mousedown', (e) => {
+  if (e.target.closest('button')) e.preventDefault();
+});
+linkPopover.addEventListener('click', (e) => {
+  const btn = e.target.closest('button[data-link]');
+  if (btn) linkAction(btn.dataset.link);
+});
+linkPopover.addEventListener('keydown', (e) => {
+  if (!e.target.matches('input')) return;
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    linkAction('apply');
+  } else if (e.key === 'Escape') {
+    e.preventDefault();
+    linkAction('cancel');
   }
 });
 document.addEventListener('keydown', (e) => {
@@ -150,7 +199,7 @@ document.addEventListener('keydown', (e) => {
   }
 });
 window.addEventListener('beforeunload', (e) => {
-  if (editorStage.hidden || editorSource.value === editorOriginal) return;
+  if (editorStage.hidden || currentSource() === editorOriginal) return;
   e.preventDefault();
   e.returnValue = '';
 });
@@ -164,6 +213,11 @@ exportBtn.addEventListener('click', () => {
 
 exportRaw.addEventListener('click', closeExportMenu);
 exportPdf.addEventListener('click', exportToPdf);
+document.getElementById('copy-agent-instructions').addEventListener('click', async () => {
+  closeExportMenu();
+  if (!state.meta) return;
+  flash((await copyText(agentInstructions())) ? 'Agent instructions copied' : 'Could not copy agent instructions');
+});
 
 document.addEventListener('click', (e) => {
   if (!exportMenu.hidden && !e.target.closest('.export-wrap')) closeExportMenu();
@@ -261,6 +315,49 @@ function headingInView(doc) {
 
 function documentHeadings(doc) {
   return Array.from(doc.querySelectorAll('h1, h2, h3, h4, h5, h6'));
+}
+
+// Where the reader is in the framed document, so a reload (an edit on disk or
+// a save from the editor) puts them back in the same section instead of at
+// the top. The section heading is found again by id; if it was renamed, by
+// its position when the outline kept its length, else by its closest text.
+// Edits above it then don't shift what's on screen.
+let pendingFrameScroll = null;
+
+function captureFrameScroll() {
+  const doc = frameDocument();
+  if (!doc) return null;
+  const headings = documentHeadings(doc);
+  const heading = headingInView(doc);
+  return {
+    scrollY: doc.defaultView.scrollY,
+    heading: heading && {
+      id: heading.id,
+      index: headings.indexOf(heading),
+      count: headings.length,
+      top: heading.getBoundingClientRect().top,
+    },
+  };
+}
+
+function restoreFrameScroll(saved) {
+  const doc = frameDocument();
+  if (!doc || !saved) return;
+  const win = doc.defaultView;
+  if (saved.heading) {
+    const headings = documentHeadings(doc);
+    let heading = headings.find((h) => h.id === saved.heading.id);
+    if (!heading && headings.length === saved.heading.count) heading = headings[saved.heading.index];
+    if (!heading) {
+      const match = DocAnchors.matchHeading(saved.heading.id, headings.map((h) => ({ id: h.id, text: h.textContent })));
+      heading = match && headings[match.index];
+    }
+    if (heading) {
+      win.scrollBy(0, heading.getBoundingClientRect().top - saved.heading.top);
+      return;
+    }
+  }
+  win.scrollTo(0, saved.scrollY);
 }
 
 // ----- Anchor links -----
@@ -573,6 +670,13 @@ filterSelect.addEventListener('change', async () => {
   if (filterSelect.value === 'deleted') await loadDeletedComments();
   renderSidebar();
 });
+const commentSortSelect = document.getElementById('comment-sort');
+commentSortSelect.value = localStorage.getItem('hc:commentSort') || 'position';
+if (!commentSortSelect.value) commentSortSelect.value = 'position';
+commentSortSelect.addEventListener('change', () => {
+  localStorage.setItem('hc:commentSort', commentSortSelect.value);
+  renderSidebar();
+});
 sendToAgentBtn.addEventListener('click', dispatchToAgent);
 
 bootstrap();
@@ -611,6 +715,8 @@ async function bootstrap() {
       applyDarkPage();
       renderHighlights();
       renderSidebar();
+      restoreFrameScroll(pendingFrameScroll);
+      pendingFrameScroll = null;
       applyPendingLocationHash();
     });
     frame.src = docUrl();
@@ -749,8 +855,11 @@ function buildFolderMenu(menu, node, stack) {
     });
     head.appendChild(back);
   }
-  const title = document.createElement('span');
+  // The title opens this folder's index (the file browser's folder view).
+  const title = document.createElement('a');
   title.className = 'folder-menu-title';
+  title.href = node.path ? `./?folder=${encodeURIComponent(node.path)}` : './';
+  title.title = 'Open folder index';
   title.textContent = node.name || 'root';
   head.appendChild(title);
   menu.appendChild(head);
@@ -835,34 +944,31 @@ async function pollComments() {
   } catch {}
 }
 
-// One dispatch button. With an agent long-polling, it queues the open
-// comments and the agent picks them up. Otherwise it copies instructions to
-// paste into an agent and queues the batch in the same click, so the pasted
-// `poll` returns immediately instead of waiting for a second trip back here.
+// One fixed button for owners and reviewers alike: it queues the comments
+// not yet sent as one batch, and the `queued` event tells a router the batch
+// is ready. Instructions for pasting into an agent are in the Export menu.
 async function dispatchToAgent() {
   if (!state.meta) return;
-  const copyFirst = !agentDispatch.waiting;
-  // Start the clipboard write before any await: browsers only allow it during
-  // the click's user activation, which a network round trip can outlast.
-  const copied = copyFirst ? copyText(agentInstructions()) : null;
+  const count = unsentCount();
   sendToAgentBtn.disabled = true;
   let queued = false;
   let error = 'Failed to queue';
   try {
-    const res = await fetch(`api/agent/queue${apiQS}`, { method: 'POST' });
+    const res = await fetch(`api/agent/queue${apiQS}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...authorHeaders() },
+      body: JSON.stringify({ source: 'viewer' }),
+    });
     const data = await res.json().catch(() => ({}));
     if (res.ok) queued = true;
     else error = data.error || error;
   } catch {}
-  if (queued) agentDispatch.queued = Math.max(agentDispatch.queued, 1);
-  agentDispatch.note = queued ? '' : error;
-  if (copied && !(await copied)) {
-    flash(queued ? 'Feedback queued, but copying instructions failed' : 'Could not copy agent instructions');
-  } else if (copied) {
-    flash(queued ? 'Instructions copied — paste them into your agent' : 'Instructions copied, but queueing failed');
-  } else if (queued) {
-    flash('Feedback sent to agent');
+  if (queued) {
+    agentDispatch.queued = Math.max(agentDispatch.queued, 1);
+    for (const comment of state.comments) if (!comment.resolved) agentDispatch.sentIds.add(comment.id);
+    flash(`Sent ${count} ${count === 1 ? 'comment' : 'comments'}`);
   }
+  agentDispatch.note = queued ? '' : error;
   updateAgentDispatch();
   pollAgentStatus();
 }
@@ -905,18 +1011,23 @@ function shellQuote(value) {
   return `'${String(value).replace(/'/g, `'"'"'`)}'`;
 }
 
+// Open comments that no queued or leased batch holds. Counted locally so a
+// new comment shows up at once, with the sent set refreshed by each poll.
+function unsentCount() {
+  return state.comments.filter((comment) => !comment.resolved && !agentDispatch.sentIds.has(comment.id)).length;
+}
+
 function updateAgentDispatch() {
-  const count = state.comments.filter((comment) => !comment.resolved).length;
+  const open = state.comments.filter((comment) => !comment.resolved).length;
+  const unsent = unsentCount();
   const { waiting, queued, note } = agentDispatch;
-  sendToAgentBtn.disabled = count === 0;
-  sendToAgentBtn.textContent = waiting && count ? `Send ${count} to agent` : 'Copy for agent';
-  sendToAgentBtn.title = waiting
-    ? 'Queue the open comments for the waiting agent'
-    : 'Copy instructions to paste into an agent, and queue the open comments for it';
+  sendToAgentBtn.disabled = unsent === 0;
+  sendToAgentBtn.textContent = unsent ? `Send ${unsent} ${unsent === 1 ? 'comment' : 'comments'}` : 'Send comments';
   if (note) agentStatus.textContent = note;
-  else if (!count) agentStatus.textContent = 'No open comments';
-  else if (queued) agentStatus.textContent = waiting ? 'Queued · agent waiting' : 'Queued · waiting for an agent to poll';
-  else agentStatus.textContent = waiting ? 'Agent waiting' : 'No agent waiting';
+  else if (!open) agentStatus.textContent = 'No open comments';
+  else if (queued) agentStatus.textContent = unsent ? 'Earlier comments sent' : 'Sent · waiting for the agent';
+  else if (!unsent) agentStatus.textContent = 'All comments sent';
+  else agentStatus.textContent = waiting ? 'Agent waiting' : '';
 }
 
 async function pollAgentStatus() {
@@ -926,6 +1037,7 @@ async function pollAgentStatus() {
     const status = await res.json();
     agentDispatch.waiting = Boolean(status.agentWaiting);
     agentDispatch.queued = status.queued || 0;
+    agentDispatch.sentIds = new Set(status.sentCommentIds || []);
     updateAgentDispatch();
   } catch {}
 }
@@ -966,8 +1078,9 @@ async function pollDocument() {
     if (isImageDoc()) {
       pageImage.src = `${docUrl()}?_t=${Date.now()}`;
     } else if (isPdfDoc()) {
-      setupPdfMode(`${docUrl()}?_t=${Date.now()}`);
+      setupPdfMode(`${docUrl()}?_t=${Date.now()}`, pdfStage.scrollTop);
     } else {
+      pendingFrameScroll = captureFrameScroll();
       frame.src = `${docUrl()}?_t=${Date.now()}`;
     }
   } catch {}
@@ -986,6 +1099,7 @@ async function openEditor() {
     return;
   }
   editorModifiedAt = state.meta.modifiedAt;
+  editorFrameScroll = captureFrameScroll();
   editorSource.value = editorOriginal;
   editorTitle.textContent = `Edit ${state.meta.name}`;
   editorStatus.textContent = '';
@@ -993,25 +1107,29 @@ async function openEditor() {
   popover.hidden = true;
   frame.hidden = true;
   editorStage.hidden = false;
-  renderEditorPreview();
-  editorSource.focus();
+  setSourceMode(false);
+  loadRichEditor(editorOriginal, editorFrameScroll && editorFrameScroll.scrollY);
   editDocumentBtn.disabled = false;
 }
 
 function closeEditor(confirmDiscard) {
   if (editorStage.hidden) return;
-  if (confirmDiscard && editorSource.value !== editorOriginal && !window.confirm('Discard your unsaved changes?')) return;
-  clearTimeout(previewTimer);
+  if (confirmDiscard && currentSource() !== editorOriginal && !window.confirm('Discard your unsaved changes?')) return;
+  clearTimeout(statusTimer);
+  hideLinkPopover();
   editorStage.hidden = true;
   frame.hidden = false;
-  editorPreview.srcdoc = '';
+  editorFrame.onload = null;
+  editorFrame.srcdoc = '';
+  richActive = null;
   editorStatus.textContent = '';
   editorStatus.classList.remove('editor-error');
 }
 
 function updateEditorStatus() {
+  clearTimeout(statusTimer);
   editorStatus.classList.remove('editor-error');
-  editorStatus.textContent = editorSource.value === editorOriginal ? '' : 'Unsaved changes';
+  editorStatus.textContent = currentSource() === editorOriginal ? '' : 'Unsaved changes';
 }
 
 function rawDirectoryUrl() {
@@ -1028,7 +1146,7 @@ function withPreviewBase(source) {
   return `${base}${source}`;
 }
 
-function markdownPreviewDocument(source) {
+function markdownEditorDocument(source) {
   return `<!doctype html><html><head><meta charset="utf-8"><base href="${escapeHtml(rawDirectoryUrl())}"><style>
     body { max-width: 840px; margin: 0 auto; padding: 2.5rem 2rem 4rem; color: #1f2328; background: #fff; font: 16px/1.6 -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; }
     h1, h2, h3, h4, h5, h6 { line-height: 1.25; margin: 1.4em 0 0.5em; }
@@ -1040,19 +1158,441 @@ function markdownPreviewDocument(source) {
     pre { overflow-x: auto; padding: .8em 1em; border-radius: 8px; background: #f6f8fa; }
     pre code { padding: 0; background: none; } blockquote { border-left: 4px solid #d8dee4; padding-left: 1em; color: #59636e; }
     table { border-collapse: collapse; } th, td { border: 1px solid #d8dee4; padding: .35em .8em; text-align: left; }
-  </style></head><body>${renderMarkdown(source, { breaks: false, headingIds: true })}</body></html>`;
+  </style></head><body>${renderMarkdown(source, { breaks: false, headingIds: true, sourceMap: true })}</body></html>`;
 }
 
-function renderEditorPreview() {
-  if (editorStage.hidden) return;
-  editorPreview.srcdoc = state.meta.kind === 'markdown'
-    ? markdownPreviewDocument(editorSource.value)
-    : withPreviewBase(editorSource.value);
+// ---- Visual editor ----
+
+const BLOCK_TYPES = [['p', 'Paragraph'], ['h1', 'Heading 1'], ['h2', 'Heading 2'], ['h3', 'Heading 3'], ['blockquote', 'Quote']];
+const BLOCK_LABELS = { li: 'List item', td: 'Table cell', th: 'Table header', h4: 'Heading 4', h5: 'Heading 5', h6: 'Heading 6', dt: 'Term', dd: 'Definition', caption: 'Caption', figcaption: 'Caption' };
+const NO_SPLIT = new Set(['td', 'th', 'caption', 'figcaption']);
+const RICH_STYLE = `
+  [data-hc-id], [data-hc-from] { outline: 1px solid transparent; outline-offset: 3px; border-radius: 3px; cursor: text; }
+  [data-hc-id]:hover, [data-hc-from]:hover { outline-color: rgba(37, 99, 235, 0.35); }
+  [data-hc-id]:focus, [data-hc-from]:focus, .hc-edit-active, .hc-edit-active:hover { outline: 2px solid #2563eb; }
+`;
+
+function editorDocument() {
+  return editorFrame.contentDocument;
+}
+
+function loadRichEditor(source, scrollY) {
+  richBase = source;
+  richDirty = new Set();
+  richActive = null;
+  richRange = null;
+  hideLinkPopover();
+  updateFormatBar();
+  editorFrame.onload = () => setupRichEditor(scrollY);
+  if (state.meta.kind === 'markdown') {
+    richRanges = [];
+    editorFrame.srcdoc = markdownEditorDocument(source);
+  } else {
+    richRanges = RichEdit.htmlBlocks(source);
+    editorFrame.srcdoc = withPreviewBase(RichEdit.annotateHtml(source, richRanges));
+  }
+}
+
+function setupRichEditor(scrollY) {
+  const doc = editorDocument();
+  if (!doc || !doc.body) return;
+  if (state.meta.kind === 'markdown') {
+    doc.querySelectorAll('[data-src-lines]').forEach((el) => {
+      const [start, end] = el.dataset.srcLines.split('-').map(Number);
+      el.dataset.hcId = richRanges.push({ start, end }) - 1;
+      el.removeAttribute('data-src-lines');
+    });
+  }
+  const style = doc.createElement('style');
+  style.textContent = RICH_STYLE;
+  (doc.head || doc.body).appendChild(style);
+  doc.querySelectorAll('[data-hc-id]').forEach((el) => { el.contentEditable = 'true'; });
+  doc.execCommand('styleWithCSS', false, false);
+  // Links never navigate the editor; the link popover opens them instead.
+  doc.addEventListener('click', (e) => {
+    if (e.target.closest && e.target.closest('a[href]')) e.preventDefault();
+  }, true);
+  doc.addEventListener('focusin', (e) => setActiveBlock(blockOf(e.target)));
+  doc.addEventListener('input', (e) => {
+    const block = blockOf(e.target);
+    if (block) markDirty(block);
+  });
+  doc.addEventListener('keydown', onEditorKeydown);
+  doc.addEventListener('paste', onEditorPaste);
+  doc.addEventListener('selectionchange', onEditorSelection);
+  doc.defaultView.addEventListener('scroll', positionLinkPopover);
+  if (scrollY) doc.defaultView.scrollTo(0, scrollY);
+}
+
+function blockOf(node) {
+  const el = node && (node.nodeType === 1 ? node : node.parentElement);
+  return el && el.closest ? el.closest('[data-hc-id], [data-hc-from]') : null;
+}
+
+function blockId(el) {
+  return el.dataset.hcId != null ? el.dataset.hcId : el.dataset.hcFrom;
+}
+
+function markDirty(block) {
+  richDirty.add(blockId(block));
+  clearTimeout(statusTimer);
+  statusTimer = setTimeout(updateEditorStatus, 150);
+}
+
+// The source as it stands: the source text in source mode, otherwise the
+// loaded source with each changed block written back over its own range.
+function currentSource() {
+  if (sourceMode) return editorSource.value;
+  const doc = editorDocument();
+  if (!doc || !richDirty.size) return richBase;
+  const markdown = state.meta.kind === 'markdown';
+  const edits = [...richDirty].map((id) => ({
+    range: richRanges[id],
+    blocks: Array.from(doc.querySelectorAll(`[data-hc-id="${id}"], [data-hc-from="${id}"]`), (el) => ({
+      tag: el.tagName.toLowerCase(),
+      content: markdown ? RichEdit.blockMarkdown(el) : RichEdit.blockHtml(el),
+    })),
+  }));
+  return markdown ? RichEdit.applyMarkdownEdits(richBase, edits) : RichEdit.applyHtmlEdits(richBase, edits);
+}
+
+function setSourceMode(on) {
+  sourceMode = on;
+  editorModeBtn.setAttribute('aria-pressed', String(on));
+  editorSource.hidden = !on;
+  editorFrame.hidden = on;
+  formatBar.hidden = on;
+  hideLinkPopover();
+}
+
+function toggleSourceMode() {
+  if (!sourceMode) {
+    editorSource.value = currentSource();
+    setSourceMode(true);
+    editorSource.focus();
+  } else {
+    setSourceMode(false);
+    loadRichEditor(editorSource.value);
+  }
+  updateEditorStatus();
+}
+
+function setActiveBlock(el) {
+  if (richActive && richActive !== el) richActive.classList.remove('hc-edit-active');
+  richActive = el || null;
+  if (el) el.classList.add('hc-edit-active');
+  updateFormatBar();
+}
+
+function updateFormatBar() {
+  const tag = richActive && richActive.tagName.toLowerCase();
+  let types = [['', 'Block type']];
+  if (tag) types = BLOCK_TYPES.some(([t]) => t === tag) ? BLOCK_TYPES : [[tag, BLOCK_LABELS[tag] || tag]];
+  formatBlock.innerHTML = types.map(([v, label]) => `<option value="${v}">${label}</option>`).join('');
+  formatBlock.value = tag || '';
+  formatBlock.disabled = types.length < 2;
+  formatBar.querySelectorAll('button').forEach((b) => { b.disabled = !richActive; });
+  formatHint.textContent = richActive ? 'Select text to format' : 'Click a heading, paragraph, or list item to edit it';
+}
+
+function retypeBlock(tag) {
+  const el = richActive;
+  if (!el || !tag || el.tagName.toLowerCase() === tag) return;
+  const next = el.ownerDocument.createElement(tag);
+  for (const attr of el.attributes) next.setAttribute(attr.name, attr.value);
+  next.append(...el.childNodes);
+  el.replaceWith(next);
+  markDirty(next);
+  next.focus();
+  placeCaret(next, Infinity);
+}
+
+function textNodes(el) {
+  const walker = el.ownerDocument.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+  const nodes = [];
+  while (walker.nextNode()) nodes.push(walker.currentNode);
+  return nodes;
+}
+
+function placeCaret(el, offset) {
+  const doc = el.ownerDocument;
+  const r = doc.createRange();
+  r.selectNodeContents(el);
+  r.collapse(true);
+  for (const node of textNodes(el)) {
+    if (offset <= node.nodeValue.length) {
+      r.setStart(node, offset);
+      r.collapse(true);
+      break;
+    }
+    offset -= node.nodeValue.length;
+    r.setStart(node, node.nodeValue.length);
+    r.collapse(true);
+  }
+  const sel = doc.getSelection();
+  sel.removeAllRanges();
+  sel.addRange(r);
+}
+
+function caretOffset(block, sel) {
+  const r = sel.getRangeAt(0);
+  const pre = block.ownerDocument.createRange();
+  pre.selectNodeContents(block);
+  pre.setEnd(r.startContainer, r.startOffset);
+  return pre.toString().length;
+}
+
+function neighborBlock(block, dir) {
+  const all = Array.from(block.ownerDocument.querySelectorAll('[data-hc-id], [data-hc-from]'));
+  return all[all.indexOf(block) + dir] || null;
+}
+
+function onEditorKeydown(e) {
+  const mod = e.metaKey || e.ctrlKey;
+  const key = e.key.toLowerCase();
+  if (mod && key === 's') {
+    e.preventDefault();
+    saveDocument();
+    return;
+  }
+  if (e.key === 'Escape') hideLinkPopover();
+  const block = blockOf(e.target);
+  if (!block) return;
+  if (mod && key === 'k') {
+    e.preventDefault();
+    applyFormat('link');
+    return;
+  }
+  if (e.key === 'Enter') {
+    // Blocks map to source ranges, so Enter makes a new block instead of a line break.
+    e.preventDefault();
+    if (!e.shiftKey && !NO_SPLIT.has(block.tagName.toLowerCase())) splitBlock(block);
+    return;
+  }
+  const sel = block.ownerDocument.getSelection();
+  if (!sel.rangeCount || !sel.isCollapsed) return;
+  const offset = caretOffset(block, sel);
+  if (e.key === 'Backspace' && offset === 0) {
+    const prev = neighborBlock(block, -1);
+    if (prev && !NO_SPLIT.has(block.tagName.toLowerCase()) && !NO_SPLIT.has(prev.tagName.toLowerCase())) {
+      e.preventDefault();
+      joinBlocks(prev, block);
+    }
+  } else if (e.key === 'ArrowUp' && offset === 0) {
+    const prev = neighborBlock(block, -1);
+    if (prev) {
+      e.preventDefault();
+      prev.focus();
+      placeCaret(prev, Infinity);
+    }
+  } else if (e.key === 'ArrowDown' && offset === block.textContent.length) {
+    const next = neighborBlock(block, 1);
+    if (next) {
+      e.preventDefault();
+      next.focus();
+      placeCaret(next, 0);
+    }
+  }
+}
+
+function splitBlock(block) {
+  const doc = block.ownerDocument;
+  const sel = doc.getSelection();
+  if (!sel.rangeCount) return;
+  const r = sel.getRangeAt(0);
+  r.deleteContents();
+  const tail = doc.createRange();
+  tail.selectNodeContents(block);
+  tail.setStart(r.startContainer, r.startOffset);
+  const rest = tail.extractContents();
+  const tag = block.tagName.toLowerCase();
+  const next = doc.createElement(/^h[1-6]$/.test(tag) ? 'p' : tag);
+  next.dataset.hcFrom = blockId(block);
+  next.contentEditable = 'true';
+  next.append(rest);
+  // An empty block needs a <br> to keep its height and take the caret.
+  if (!next.textContent) next.innerHTML = '<br>';
+  if (!block.textContent) block.innerHTML = '<br>';
+  block.after(next);
+  markDirty(block);
+  next.focus();
+  placeCaret(next, 0);
+}
+
+function joinBlocks(prev, block) {
+  const caret = prev.textContent.length;
+  if (!prev.textContent) prev.textContent = '';
+  const moved = Array.from(block.childNodes).filter((n) => !(n.nodeName === 'BR' && !block.textContent));
+  prev.append(...moved);
+  markDirty(prev);
+  markDirty(block);
+  block.remove();
+  if (!prev.textContent) prev.innerHTML = '<br>';
+  prev.focus();
+  placeCaret(prev, caret);
+}
+
+function onEditorPaste(e) {
+  const block = blockOf(e.target);
+  if (!block) return;
+  // Plain text only, so formatting copied from other apps never reaches the file.
+  e.preventDefault();
+  const text = e.clipboardData.getData('text/plain').replace(/\s*\n\s*/g, ' ');
+  const doc = block.ownerDocument;
+  const sel = doc.getSelection();
+  if (!sel.isCollapsed && /^(https?:\/\/|mailto:)\S+$/.test(text.trim())) {
+    // A URL pasted over selected text links it.
+    const a = wrapLink(doc, text.trim());
+    if (a) showLinkPopover(a, false);
+  } else {
+    doc.execCommand('insertText', false, text);
+  }
+  markDirty(block);
+}
+
+function linkAt(node) {
+  const el = node && (node.nodeType === 1 ? node : node.parentElement);
+  const a = el && el.closest ? el.closest('a') : null;
+  return a && blockOf(a) ? a : null;
+}
+
+function onEditorSelection() {
+  const doc = editorDocument();
+  const sel = doc && doc.getSelection();
+  if (!sel || !sel.rangeCount || !blockOf(sel.anchorNode)) return;
+  richRange = sel.getRangeAt(0).cloneRange();
+  const a = linkAt(sel.anchorNode);
+  if (richLink && richLink.editing) {
+    if (a === richLink.a) return;
+    linkAction('cancel');
+  }
+  if (a !== (richLink && richLink.a)) {
+    if (a) showLinkPopover(a, false);
+    else hideLinkPopover();
+  }
+}
+
+function applyFormat(cmd) {
+  const doc = editorDocument();
+  const block = richActive;
+  if (!doc || !block || !block.isConnected) return;
+  const sel = doc.getSelection();
+  if (doc.activeElement !== block) {
+    block.focus();
+    if (richRange && block.contains(richRange.startContainer)) {
+      sel.removeAllRanges();
+      sel.addRange(richRange);
+    }
+  }
+  if (cmd === 'link') {
+    const existing = sel.rangeCount && linkAt(sel.anchorNode);
+    if (existing) return showLinkPopover(existing, true);
+  }
+  if (!sel.rangeCount || sel.isCollapsed || !block.contains(sel.anchorNode) || !block.contains(sel.focusNode)) {
+    formatHint.textContent = 'Select some text first';
+    return;
+  }
+  if (cmd === 'link') {
+    const a = wrapLink(doc, '');
+    if (a) showLinkPopover(a, true);
+    return;
+  }
+  if (cmd === 'code') {
+    const r = sel.getRangeAt(0);
+    const code = doc.createElement('code');
+    code.textContent = r.toString();
+    r.deleteContents();
+    r.insertNode(code);
+  } else {
+    doc.execCommand(cmd);
+  }
+  markDirty(block);
+}
+
+function wrapLink(doc, href) {
+  doc.execCommand('createLink', false, '__hc_new_link__');
+  const a = doc.querySelector('a[href="__hc_new_link__"]');
+  if (a) a.setAttribute('href', href);
+  return a;
+}
+
+function showLinkPopover(a, editing) {
+  richLink = a ? { a, editing } : null;
+  if (!a) {
+    linkPopover.hidden = true;
+    linkPopover.innerHTML = '';
+    return;
+  }
+  const href = a.getAttribute('href') || '';
+  linkPopover.innerHTML = editing
+    ? `<input type="text" aria-label="Link address" placeholder="Paste a URL or a document path" value="${escapeHtml(href)}"><button type="button" data-link="apply">Apply</button>`
+    : `<span class="link-popover-url" title="${escapeHtml(href)}">${escapeHtml(href)}</span><button type="button" data-link="open">Open</button><button type="button" data-link="edit">Edit</button><button type="button" data-link="remove" class="danger">Remove</button>`;
+  linkPopover.hidden = false;
+  positionLinkPopover();
+  const input = linkPopover.querySelector('input');
+  if (input) {
+    input.focus();
+    input.select();
+  }
+}
+
+function hideLinkPopover() {
+  showLinkPopover(null);
+}
+
+function positionLinkPopover() {
+  if (!richLink) return;
+  if (!richLink.a.isConnected) return hideLinkPopover();
+  const stage = editorStage.getBoundingClientRect();
+  const fr = editorFrame.getBoundingClientRect();
+  const r = richLink.a.getBoundingClientRect();
+  let top = fr.top - stage.top + r.bottom + 6;
+  // Open above the link when there is no room below it.
+  if (top + linkPopover.offsetHeight > stage.height) top = fr.top - stage.top + r.top - linkPopover.offsetHeight - 6;
+  const left = Math.max(8, Math.min(fr.left - stage.left + r.left, stage.width - linkPopover.offsetWidth - 8));
+  linkPopover.style.top = `${top}px`;
+  linkPopover.style.left = `${left}px`;
+}
+
+function linkAction(act) {
+  if (!richLink) return;
+  const { a } = richLink;
+  const block = blockOf(a);
+  if (act === 'edit') return showLinkPopover(a, true);
+  if (act === 'open') {
+    const url = a.href; // resolved against the document's own folder
+    const docPath = documentPathForLink(url, location.origin, appRoot, treeCache);
+    const target = docPath ? new URL(`v/${encodePath(docPath)}${new URL(url).hash}`, document.baseURI).toString() : url;
+    window.open(target, '_blank', 'noopener,noreferrer');
+    return;
+  }
+  const unwrap = () => a.replaceWith(...a.childNodes);
+  if (act === 'apply') {
+    const href = linkPopover.querySelector('input').value.trim();
+    if (href) a.setAttribute('href', href);
+    else unwrap();
+  }
+  if (act === 'cancel' && !a.getAttribute('href')) unwrap();
+  if (act === 'remove') unwrap();
+  hideLinkPopover();
+  if (!block) return;
+  markDirty(block);
+  block.focus();
+  if (a.isConnected) {
+    // Put the caret right after the link, which keeps the popover closed.
+    const r = block.ownerDocument.createRange();
+    r.setStartAfter(a);
+    r.collapse(true);
+    const sel = block.ownerDocument.getSelection();
+    sel.removeAllRanges();
+    sel.addRange(r);
+  }
 }
 
 async function saveDocument() {
   if (editorStage.hidden || editorSave.disabled) return;
-  if (!editorSource.value.length) {
+  const source = currentSource();
+  if (!source.length) {
     editorStatus.textContent = 'Document cannot be empty';
     editorStatus.classList.add('editor-error');
     return;
@@ -1067,8 +1607,10 @@ async function saveDocument() {
       headers: {
         'Content-Type': 'text/plain; charset=utf-8',
         'X-Document-Modified-At': editorModifiedAt,
+        'X-Upload-Source': 'editor',
+        'X-Upload-Author': encodeURIComponent(authorInput.value || ''),
       },
-      body: editorSource.value,
+      body: source,
     });
     const result = await res.json().catch(() => ({}));
     if (!res.ok) {
@@ -1078,7 +1620,7 @@ async function saveDocument() {
       editorStatus.classList.add('editor-error');
       return;
     }
-    editorOriginal = editorSource.value;
+    editorOriginal = source;
     editorModifiedAt = result.modifiedAt;
     const metaRes = await fetch(`api/file${apiQS}`);
     if (metaRes.ok) {
@@ -1092,6 +1634,7 @@ async function saveDocument() {
       lastDocModifiedAt = result.modifiedAt;
     }
     closeEditor(false);
+    pendingFrameScroll = editorFrameScroll;
     frame.src = `${docUrl()}?_t=${Date.now()}`;
     flash('Document saved');
   } catch {
@@ -1117,6 +1660,10 @@ function injectFrameHooks() {
     svg .hc-highlight.hc-resolved { fill: inherit; stroke: rgba(150, 150, 150, 0.45); }
     svg .hc-highlight.hc-active { stroke: rgba(255, 152, 0, 0.9); }
     img { cursor: crosshair; }
+    .hc-nearest { display: inline-block; margin: 0 4px; padding: 0 5px; border: 1.5px dashed #dc2626; border-radius: 999px; background: rgba(254, 226, 226, 0.85); color: #991b1b; font: 600 10px/1.5 system-ui, sans-serif; text-indent: 0; vertical-align: 0.15em; cursor: pointer; user-select: none; }
+    .hc-nearest::after { content: 'removed text'; }
+    .hc-nearest.hc-resolved { border-color: rgba(120, 120, 120, 0.6); background: rgba(220, 220, 220, 0.6); color: #555; }
+    .hc-nearest.hc-active { border-style: solid; box-shadow: 0 0 0 2px rgba(220, 38, 38, 0.25); }
     .hc-image-region { position: fixed; z-index: 2147483646; box-sizing: border-box; border: 2px solid rgba(255, 152, 0, 0.9); background: rgba(255, 213, 79, 0.25); border-radius: 2px; cursor: pointer; transition: background 0.15s, border-color 0.15s; }
     .hc-image-region:hover { background: rgba(255, 213, 79, 0.4); }
     .hc-image-region.hc-resolved { border-color: rgba(130, 130, 130, 0.55); background: rgba(200, 200, 200, 0.15); }
@@ -1178,7 +1725,7 @@ function injectFrameHooks() {
         return;
       }
     }
-    const span = e.target.closest && e.target.closest('.hc-highlight');
+    const span = e.target.closest && e.target.closest('.hc-highlight, .hc-nearest');
     if (span) {
       const cid = span.dataset.commentId;
       setActiveComment(cid, { scrollSidebar: true });
@@ -1332,7 +1879,9 @@ let pdfDocument = null;
 let pdfPageObserver = null;
 const pdfPageStates = new Map();
 
-async function setupPdfMode(url = docUrl()) {
+// scrollTop: where to put the reader back once enough pages are laid out,
+// when reloading an updated PDF.
+async function setupPdfMode(url = docUrl(), scrollTop = 0) {
   const generation = ++pdfLoadGeneration;
   if (pdfPageObserver) pdfPageObserver.disconnect();
   pdfPageObserver = null;
@@ -1406,7 +1955,12 @@ async function setupPdfMode(url = docUrl()) {
       wirePdfOverlay(overlay);
       pdfPageStates.set(pageEl, { page, pageEl, canvas, viewport, renderTask: null, rendered: false, visible: false });
       pdfPageObserver.observe(pageEl);
+      if (scrollTop && pdfStage.scrollHeight >= scrollTop + pdfStage.clientHeight) {
+        pdfStage.scrollTop = scrollTop;
+        scrollTop = 0;
+      }
     }
+    if (scrollTop) pdfStage.scrollTop = scrollTop;
     pdfLoading.hidden = true;
     renderHighlights();
     applyPendingLocationHash();
@@ -1701,7 +2255,7 @@ document.getElementById('start-comment').addEventListener('click', async () => {
 async function reattachComment(commentId, anchor) {
   const res = await fetch(`api/file/comments/${commentId}${apiQS}`, {
     method: 'PATCH',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', ...authorHeaders() },
     body: JSON.stringify({ anchor }),
   });
   if (!res.ok) {
@@ -1740,7 +2294,7 @@ function openComposerForNewComment(anchor) {
   composer.querySelector('[data-action="save"]').addEventListener('click', async () => {
     const text = ta.value.trim();
     if (!text) return;
-    await createComment(anchor, text);
+    await createComment(anchor, text, composer.querySelector('[data-field="question"]').checked);
     host.remove();
     state.pendingAnchor = null;
     clearDraftRegion();
@@ -1750,11 +2304,11 @@ function openComposerForNewComment(anchor) {
   ta.focus();
 }
 
-async function createComment(anchor, text) {
+async function createComment(anchor, text, question = false) {
   const res = await fetch(`api/file/comments${apiQS}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ anchor, text, author: authorInput.value || 'Anonymous' }),
+    body: JSON.stringify({ anchor, text, author: authorInput.value || 'Anonymous', ...(question ? { question } : {}) }),
   });
   if (!res.ok) {
     flash('Failed to create comment');
@@ -1771,7 +2325,8 @@ async function addReply(commentId, text) {
   const res = await fetch(`api/file/comments/${commentId}/replies${apiQS}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ text, author: authorInput.value || 'Anonymous' }),
+    // A reviewer's reply in the viewer always reopens the thread.
+    body: JSON.stringify({ text, author: authorInput.value || 'Anonymous', reopen: true }),
   });
   if (!res.ok) {
     flash('Failed to reply');
@@ -1788,7 +2343,7 @@ async function addReply(commentId, text) {
 async function setResolved(commentId, resolved) {
   const res = await fetch(`api/file/comments/${commentId}${apiQS}`, {
     method: 'PATCH',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', ...authorHeaders() },
     body: JSON.stringify({ resolved }),
   });
   if (!res.ok) return;
@@ -1800,7 +2355,10 @@ async function setResolved(commentId, resolved) {
 }
 
 async function deleteComment(commentId) {
-  const res = await fetch(`api/file/comments/${commentId}${apiQS}`, { method: 'DELETE' });
+  const res = await fetch(`api/file/comments/${commentId}${apiQS}`, {
+    method: 'DELETE',
+    headers: authorHeaders(),
+  });
   if (!res.ok) {
     flash('Failed to delete comment');
     return;
@@ -1820,7 +2378,7 @@ async function deleteComment(commentId) {
 async function restoreComment(commentId) {
   const res = await fetch(`api/file/comments/${commentId}${apiQS}`, {
     method: 'PATCH',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', ...authorHeaders() },
     body: JSON.stringify({ deleted: false }),
   });
   if (!res.ok) {
@@ -1890,6 +2448,7 @@ function clearHighlights() {
     while (span.firstChild) parent.insertBefore(span.firstChild, span);
     parent.removeChild(span);
   }
+  doc.querySelectorAll('.hc-nearest').forEach((el) => el.remove());
   doc.body.normalize();
 }
 
@@ -1903,6 +2462,7 @@ function renderHighlights() {
   const hideResolved = hideResolvedToggle.checked;
   const fullText = collectText(doc.body);
   const resolved = [];
+  const nearestMarkers = [];
   for (const c of state.comments) {
     if (hideResolved && c.resolved) continue;
     if (isRegionAnchor(c.anchor)) {
@@ -1925,6 +2485,9 @@ function renderHighlights() {
     }
     const r = c.anchor.stale ? null : AnchorResolver.resolveAnchor(fullText, c.anchor);
     c._anchorOrphaned = !r;
+    const nearest = r ? null : AnchorResolver.nearestPosition(fullText, c.anchor);
+    c._nearestIdx = nearest ? nearest.startIdx : undefined;
+    if (nearest) nearestMarkers.push({ comment: c, startIdx: nearest.startIdx });
     if (!r) continue;
     resolved.push({ comment: c, startIdx: r.startIdx, length: r.length });
   }
@@ -1932,7 +2495,37 @@ function renderHighlights() {
   for (const r of resolved) {
     applyHighlight(doc.body, r.comment, r.startIdx, r.length);
   }
+  // Markers add no text, so the offsets above stay valid while inserting them.
+  for (const m of nearestMarkers) insertNearestMarker(doc.body, m.comment, m.startIdx);
   paintLinkTarget();
+}
+
+// A comment whose text was removed gets a small marker where that text most
+// likely was, so readers can still see roughly what it was about.
+function insertNearestMarker(root, comment, idx) {
+  const doc = root.ownerDocument;
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, null);
+  let total = 0;
+  let target = null;
+  let offset = 0;
+  let n;
+  while ((n = walker.nextNode())) {
+    const end = total + n.nodeValue.length;
+    target = n;
+    offset = Math.min(n.nodeValue.length, Math.max(0, idx - total));
+    if (idx < end) break;
+    total = end;
+  }
+  const marker = doc.createElement('span');
+  marker.className = 'hc-nearest' + (comment.resolved ? ' hc-resolved' : '');
+  marker.dataset.commentId = comment.id;
+  marker.title = `Commented text was removed: “${truncate(comment.anchor.quote || '', 140)}”`;
+  if (!target) return root.appendChild(marker);
+  // Text inside SVG, scripts, or form fields can't host an HTML element;
+  // put the marker just before that element instead.
+  const host = target.parentNode.closest('svg, script, style, textarea, title');
+  if (host) return host.parentNode.insertBefore(marker, host);
+  target.parentNode.insertBefore(marker, offset ? target.splitText(offset) : target);
 }
 
 function applyHighlight(root, comment, startIdx, length) {
@@ -1992,7 +2585,7 @@ function renderSidebar() {
   let comments = filter === 'deleted' ? [...state.deletedComments] : [...state.comments];
   if (filter === 'open') comments = comments.filter((c) => !c.resolved);
   if (filter === 'resolved') comments = comments.filter((c) => c.resolved);
-  comments.sort((a, b) => anchorSortKey(a.anchor) - anchorSortKey(b.anchor));
+  comments.sort(compareComments);
   if (!comments.length) {
     const empty = document.createElement('div');
     empty.className = 'muted empty';
@@ -2034,6 +2627,7 @@ function renderThread(comment) {
     <div class="thread-quote">${quoteHtml}${orphaned ? '<span class="orphan-badge">text changed</span>' : ''}${deleted ? '<span class="deleted-badge">deleted</span>' : ''}</div>
     <div class="thread-meta">
       <strong>${escapeHtml(comment.author)}</strong>
+      ${comment.question ? '<span class="question-badge" title="The agent answers in a reply instead of editing">Question</span>' : ''}
       <span>${formatDate(comment.createdAt)}</span>
     </div>
   `;
@@ -2046,6 +2640,8 @@ function renderThread(comment) {
       ? isPdfDoc()
         ? 'The selected page is no longer in this version of the PDF, so there is no region to show.'
         : 'The selected image is no longer in this version of the document, so there is no region to show.'
+      : typeof comment._nearestIdx === 'number'
+      ? 'The selected text is no longer in this version of the document. A dashed “removed text” marker shows where it most likely was.'
       : 'The selected text is no longer in this version of the document, so there is no highlight to show.';
     wrap.appendChild(notice);
   }
@@ -2140,9 +2736,28 @@ function openReplyBox(threadEl, commentId) {
   });
 }
 
-function anchorSortKey(anchor) {
+function positionSortKey(comment) {
+  const anchor = comment.anchor;
   if (isRegionAnchor(anchor)) return (anchor.pageNumber || anchor.imageIndex || 0) * 1e9 + anchor.y * 1e6 + anchor.x * 1e3;
+  // A comment whose text is gone sorts where its nearest-position marker sits.
+  if (typeof comment._nearestIdx === 'number') return comment._nearestIdx;
   return anchor && typeof anchor.startIdx === 'number' ? anchor.startIdx : 0;
+}
+
+function lastActivity(comment) {
+  return [comment.createdAt, ...(comment.replies || []).map((r) => r.createdAt)]
+    .filter(Boolean).sort().pop() || '';
+}
+
+// ISO timestamps compare correctly as strings; ties fall back to document order.
+function compareComments(a, b) {
+  const byPosition = positionSortKey(a) - positionSortKey(b);
+  switch (commentSortSelect.value) {
+    case 'newest': return (b.createdAt || '').localeCompare(a.createdAt || '') || byPosition;
+    case 'oldest': return (a.createdAt || '').localeCompare(b.createdAt || '') || byPosition;
+    case 'activity': return lastActivity(b).localeCompare(lastActivity(a)) || byPosition;
+    default: return byPosition;
+  }
 }
 
 function setActiveComment(commentId, opts = {}) {
@@ -2170,9 +2785,9 @@ function setActiveComment(commentId, opts = {}) {
   }
   const doc = frame.contentDocument;
   if (doc && !isImageDoc() && !isPdfDoc()) {
-    doc.querySelectorAll('.hc-highlight.hc-active, .hc-image-region.hc-active').forEach((el) => el.classList.remove('hc-active'));
+    doc.querySelectorAll('.hc-highlight.hc-active, .hc-nearest.hc-active, .hc-image-region.hc-active').forEach((el) => el.classList.remove('hc-active'));
     if (commentId) {
-      const target = doc.querySelector(`.hc-highlight[data-comment-id="${commentId}"], .hc-image-region[data-comment-id="${commentId}"]`);
+      const target = doc.querySelector(`.hc-highlight[data-comment-id="${commentId}"], .hc-nearest[data-comment-id="${commentId}"], .hc-image-region[data-comment-id="${commentId}"]`);
       if (target) {
         target.classList.add('hc-active');
         if (opts.scrollFrame) {

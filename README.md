@@ -23,7 +23,9 @@ npx html-comments serve /path/to/your/html
 
 Then open `http://localhost:4747` and you'll see a file tree. Click a file to open it in the viewer, select text or drag a box on an image/PDF page, and leave comments.
 
-Click a folder to open a view of just that folder (`/?folder=docs/specs`, with breadcrumbs back up; the ▸ twisty still expands it inline). Every folder view has a **Sort** menu: name, latest activity (newest of the last edit and the last comment or reply, rolled up to folders), recently updated, or open comments. Your choice is remembered.
+In the viewer, the comment sidebar's **Sort** menu orders threads by document order, newest first, oldest first, or latest activity (newest comment or reply). Your choice is remembered.
+
+Click a folder to open its index page, a view of just that folder (`/?folder=docs/specs`, with breadcrumbs back up; the ▸ twisty still expands it inline). In the viewer, clicking a folder in the path opens a dropdown of its pages, and the folder name at the top of that dropdown links to the same index page. Every folder view has a **Sort** menu: name, latest activity (newest of the last edit and the last comment or reply, rolled up to folders), recently updated, or open comments. Your choice is remembered.
 
 ## URLs
 
@@ -51,7 +53,7 @@ With `UPLOADS_ENABLED=1`, the file browser grows an **Upload** button: pick or d
 
 **New markdown** opens a blank editor with a live preview (`/new`, prefilled with the folder you were viewing). Pick a path, write, and **Create** (or <kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>S</kbd>) publishes it and opens it in the viewer; it never overwrites an existing document.
 
-HTML and Markdown viewers also get an **Edit** button when the current user can modify the file. The editor shows the original source and a rendered preview side by side; **Save** updates the file through the same atomic publishing and comment re-anchoring flow. If someone else updates the document while the editor is open, the save is rejected instead of overwriting their version. Use <kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>S</kbd> to save.
+HTML and Markdown viewers also get an **Edit** button when the current user can modify the file. Editing happens in place on the rendered page: click a heading, paragraph, list item, or table cell and type. Enter splits a block and Backspace at its start joins it to the one above; a format bar sets the block type and adds bold, italic, code, and links (<kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>K</kbd>, or paste a URL over selected text). Only the blocks you change are written back, so the rest of the file stays byte for byte as it was. **Source** switches to the raw file for anything else, such as code blocks, tables in Markdown, or HTML that is built by scripts. **Save** updates the file through the same atomic publishing and comment re-anchoring flow. If someone else updates the document while the editor is open, the save is rejected instead of overwriting their version. Use <kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>S</kbd> to save.
 
 When `TRUST_IDENTITY_HEADER` is configured, the destination is prefilled with your personal folder, derived from your signed-in identity (`eric.olson@corp.com` → `eric_olson/`). Nothing is created at login — the folder appears with your first upload.
 
@@ -96,7 +98,7 @@ usually look best with it left off.
 - `quote` — the literal selected text
 - `contextBefore` / `contextAfter` — 40 chars on either side
 
-When a document is republished, the server re-anchors each thread against the new rendered text using exact quote/context matching, whitespace-normalized matching, then a conservative fuzzy fallback. It updates `startIdx`/`length` but keeps the original quote and context as an audit trail. If the text is gone, the anchor gets `stale: true` and `staleSince`; the viewer shows a **text changed** badge instead of silently dropping the highlight. Reviewers can re-attach the thread to newly selected text, which moves the old anchor into `previousAnchors`. For markdown, anchors index into the rendered text; for JSON and JSONL, they index into the displayed source text.
+When a document is republished, the server re-anchors each thread against the new rendered text using exact quote/context matching, whitespace-normalized matching, then a conservative fuzzy fallback. It updates `startIdx`/`length` but keeps the original quote and context as an audit trail. If the text is gone, the anchor gets `stale: true` and `staleSince`; the viewer shows a **text changed** badge instead of silently dropping the highlight, and puts a dashed **removed text** marker in the document where the text most likely was (right after the longest surviving piece of its preceding context, or before its following context, else at its old offset); clicking either the marker or the thread jumps between them. Reviewers can re-attach the thread to newly selected text, which moves the old anchor into `previousAnchors`. For markdown, anchors index into the rendered text; for JSON and JSONL, they index into the displayed source text.
 
 **Image** comments are anchored to a rectangular region, stored as fractions of the image size:
 
@@ -119,28 +121,51 @@ Comments are stored in `<html-dir>/.html-comments/<sha1-of-relpath>.json`, separ
 The `html-comments` executable wraps the JSON API in task-oriented commands. Set
 `HTML_COMMENTS_URL` when the server is not at `http://localhost:4747`; set
 `HTML_COMMENTS_TOKEN` to send a bearer token through an authenticating proxy.
-Replies use `agent` as their author unless `HTML_COMMENTS_AUTHOR` is set or a
-verified proxy identity overrides it.
+Replies, and the events written by `publish`, `resolve`, and `queue <doc>`, use
+`agent` as their author unless `HTML_COMMENTS_AUTHOR` is set or a verified proxy
+identity overrides it. `queue <doc> [--source name]` queues a document's open
+comments and records `cli` (or the given name) as the batch's source.
 Running it with no arguments shows the live review inbox and a suggested next
 command rather than generic help.
 
 ```bash
 html-comments                                      # live dashboard
 html-comments list --status open
+html-comments list --status unsent --quiet-for 900  # pages ready for a router to queue
 html-comments show docs/spec --content
 html-comments queue                                # non-destructive inspection
-html-comments poll --path docs/spec --lease 300    # lease this document
+html-comments queue docs/spec --source router      # queue a page's open comments
+html-comments poll --path docs/spec --lease 300    # lease this document, or get its open comments
 html-comments reply docs/spec <cid> "Applied" --resolve
 printf 'Applied the requested changes\n' | html-comments reply docs/spec <cid> --stdin --resolve
 html-comments ack <job-id> <lease-id>               # remove completed job
 html-comments publish spec.html --to docs/spec.html
+html-comments fetch docs/spec --out spec.html       # live copy to merge into
+html-comments versions docs/spec                   # previous versions
+html-comments restore docs/spec <version-id>
 html-comments updates --since <ISO-time>
 ```
 
+`publish` is conflict-safe. It remembers the `modifiedAt` of each file it
+last wrote or fetched (in `~/.config/html-comments/publish-state.json`, or
+`HTML_COMMENTS_STATE`) and refuses to overwrite the file if it has changed
+since. A publisher with no record of a path is also refused when the last write
+was an in-viewer edit. The `PUBLISH_CONFLICT` error says when the file changed,
+whether it was an in-viewer edit, and by whom. Run `fetch` to download the live
+version, merge your changes into it, and publish again. `--force` overwrites
+anyway, and the replaced content is still kept as a version.
+
+A `reply` from the CLI leaves a resolved thread resolved. Pass `--reopen` to
+reopen it.
+
 Commands write structured JSON to stdout. Long-poll status is written only to
-stderr, so stdout remains safe to pipe into `jq`. Use `html-comments --help`
-for the complete command reference. The original server entry point remains
-available as `node server.js [<html-dir>]`.
+stderr, so stdout remains safe to pipe into `jq`. `poll` waits at most 60
+seconds by default (`--timeout` changes it) and then prints
+`{ "status": "timeout" }`, so an agent's tool call never hangs; run it again to
+keep waiting. With `--path` and nothing queued for that document, `poll`
+returns its open comments right away, without a lease or anything to ack. Use
+`html-comments --help` for the complete command reference. The original server
+entry point remains available as `node server.js [<html-dir>]`.
 
 ### HTTP API
 
@@ -153,9 +178,9 @@ Files are identified by their extension-free doc path relative to the served roo
 | `GET` | `/health` | Liveness check, returns `{ "ok": true }` (also served un-prefixed at the root when `BASE_PATH` is set) |
 | `GET` | `/api/root` | Absolute path of the served root + configured `basePath` |
 | `GET` | `/api/tree` | Recursive tree of supported files, each with `path` (doc path), `file` (real filename), `kind` (`html`/`markdown`/`json`/`pdf`/`image`) and comment counts |
-| `GET` | `/api/documents?status=open\|resolved\|uncommented\|all&limit=50` | Flat, bounded agent inbox with total count; defaults to documents with open comments |
+| `GET` | `/api/documents?status=open\|unsent\|resolved\|uncommented\|all&limit=50` | Flat, bounded agent inbox with total count; defaults to documents with open comments. `unsent` lists documents with open comments that no queued or leased batch holds, adding `unsentCount`, `firstUnsentAt`, and `unsentActivityAt`; see [Batching for a cron](#batching-for-a-cron) for its `quietFor` and `maxWait` |
 | `GET` | `/api/agent/home` | Compact dashboard with document, open-review, and queued-review counts |
-| `GET` | `/api/updates?since=<ISO>` | Recent activity across all files, oldest first: `{ now, events: [{ at, kind, path, file, commentId?, author? }] }`. Comment/review kinds include `created`, `replied`, `resolved`, `unresolved`, `deleted`, `restored`, `reattached`, and `queued`; republishing can add `anchors_rewritten` / `anchors_orphaned` events with counts. File kinds include `uploaded`, `removed`, `moved`, `archived`, `unarchived`, and `shared`. Omit `since` for everything retained (the log is capped at the most recent ~500 events). |
+| `GET` | `/api/updates?since=<ISO>` | Recent activity across all files, oldest first: `{ now, events: [{ at, kind, path, file, commentId?, author?, source? }] }`. `author` is the verified identity when there is one; otherwise the name the client supplied (a body `author`, `X-Upload-Author` on uploads, or the percent-encoded `X-Author` header on other writes), so anonymous deployments can still tell a person from an agent. `queued` events are written whenever a batch is created or its comments change, and carry `source` (`viewer`, `cli`, or the caller's name), `jobId`, `commentCount`, `commentIds`, `updated: true` when an existing batch grew, and `followsJobId` when the batch waits behind one an agent is working on. `completed` events mark a finished round: an ack, or a leased batch whose last comment was resolved or deleted; they carry `jobId`, `source`, and `unresolvedCount`. Comment/review kinds include `created`, `replied`, `resolved`, `unresolved`, `deleted`, `restored`, `reattached`, `queued`, and `completed`; republishing can add `anchors_rewritten` / `anchors_orphaned` events with counts. `uploaded` events carry `source` (`editor`, `cli`, `upload`, or `restore`), the writer's `author` when known, and `previousVersion` when content was replaced. File kinds include `uploaded`, `removed`, `moved`, `archived`, `unarchived`, and `shared`. Omit `since` for everything retained (the log is capped at the most recent ~500 events). |
 | `GET` | `/api/file?path=...` | File metadata (incl. `kind`) + active comments (soft-deleted comments are excluded) |
 | `GET` | `/api/file/html?path=...` | The raw HTML; for markdown and JSON/JSONL, the rendered HTML that text anchors index into |
 | `GET` | `/raw/<file>` | The file as-is, by real filename (use this for markdown/JSON source, image bytes, or sibling assets) |
@@ -175,8 +200,8 @@ Documents restricted via sharing return 404 on every route (tree, file, comments
 | Method | Path | Body | Description |
 | --- | --- | --- | --- |
 | `GET` | `/api/file/comments?path=...&status=open\|resolved\|all\|deleted` | — | List comments. `all` still excludes soft-deleted threads; use `deleted` for the trash view. |
-| `POST` | `/api/file/comments?path=...` | `{ anchor, text, author? }` — anchor is `{ startIdx, length, quote?, contextBefore?, contextAfter? }` for text or `{ x, y, w, h, pageNumber?, pageWidth?, pageHeight?, imageWidth?, imageHeight?, imageSrc?, imageIndex?, imageOccurrence? }` for PDF/image regions; `pageNumber` is required for PDFs | Create a comment |
-| `POST` | `/api/file/comments/:cid/replies?path=...` | `{ text, author? }` | Reply on a thread |
+| `POST` | `/api/file/comments?path=...` | `{ anchor, text, author?, question? }` — `question: true` asks the agent for an answer instead of an edit; anchor is `{ startIdx, length, quote?, contextBefore?, contextAfter? }` for text or `{ x, y, w, h, pageNumber?, pageWidth?, pageHeight?, imageWidth?, imageHeight?, imageSrc?, imageIndex?, imageOccurrence? }` for PDF/image regions; `pageNumber` is required for PDFs | Create a comment |
+| `POST` | `/api/file/comments/:cid/replies?path=...` | `{ text, author?, reopen? }` | Reply on a thread. A reply on a resolved thread reopens it unless its author is the one who resolved it (`resolvedBy`). `reopen: true\|false` overrides that rule. |
 | `POST` | `/api/file/comments/:cid/complete?path=...` | `{ text, author? }` | Atomically reply and resolve—the normal agent completion action |
 | `PATCH` | `/api/file/comments/:cid?path=...` | `{ resolved?: boolean, text?: string, anchor?: object, deleted?: false }` | Resolve/edit, manually re-attach with a replacement anchor, or restore a soft-deleted thread with `{ "deleted": false }` |
 | `DELETE` | `/api/file/comments/:cid?path=...` | — | Soft-delete. The thread is removed from normal and agent views but retained with `deletedAt` for restoration. |
@@ -193,16 +218,24 @@ while true; do
 done
 ```
 
-Add as many comments as needed, then click the dispatch button in the viewer's
-comment panel. It adapts to whether an agent is listening:
+Add as many comments as needed, then click **Send N comments** in the viewer's
+comment panel. N counts the open comments not yet in a queued batch, and the
+button is the same for the document's owner and for reviewers: it queues them
+as one batch and wakes a waiting agent. To hand the page to an agent by hand,
+**Export → Copy agent instructions** copies CLI steps to paste into it; with
+nothing queued, the pasted `html-comments poll --path` returns the open
+comments at once.
 
-- **Send N to agent** (an agent is long-polling): queues the batch and wakes it.
-- **Copy for agent** (nobody is waiting): copies CLI instructions to paste into
-  any agent *and* queues the batch in the same click, so the pasted
-  `html-comments poll` returns the review immediately.
+Tick **Question** when adding a comment to ask for an answer rather than a
+change. The comment is stored with `question: true`, shown with a Question
+badge, and the agent is told to answer it in a reply and resolve it without
+editing the document.
 
 Repeated sends for the same document and recipient update the existing job
-rather than adding duplicates. Poll returns one JSON object containing the
+rather than adding duplicates. If an agent already holds a lease on the
+document, its batch is left alone: threads it was not handed, or that changed
+since, go into one follow-up batch that is delivered once the agent acks or its
+lease expires. Only one batch per document is leased at a time. Poll returns one JSON object containing the
 document, a snapshot of every open comment thread, a lease, and a ready-to-use
 `prompt`. If no review is sent within the timeout it returns `204 No Content`;
 the loop reconnects and keeps waiting. Queued batches are persisted. Polling
@@ -213,15 +246,37 @@ returned job and lease IDs. An expired lease makes the same job pollable again.
 | Method | Path | Description |
 | --- | --- | --- |
 | `GET` | `/api/agent/queue` | Non-destructively list accessible queued and leased review batches. |
-| `GET` | `/api/agent/poll?path=docs/spec&timeout=25&lease=300` | Wait up to 30 seconds for and lease a review batch. With `path`, only that document is eligible; otherwise the oldest accessible batch is leased. Leases may be 1–3600 seconds. |
-| `POST` | `/api/agent/queue?path=...` | Bundle all open comments on a document and wake a waiting agent. Repeated sends for the same document/recipient are coalesced. |
-| `POST` | `/api/agent/jobs/:jobId/ack` | With `{ leaseId }`, acknowledge and remove a completed leased batch. |
-| `GET` | `/api/agent/status?path=...` | Report queued batches and whether an agent is currently waiting. |
+| `GET` | `/api/agent/poll?path=docs/spec&timeout=25&lease=300` | Wait up to 30 seconds for and lease a review batch. With `path`, only that document is eligible; otherwise the oldest accessible batch is leased. Leases may be 1–3600 seconds. When `path` has nothing queued, its open comments return at once as `{ job: null, review: { path, file, comments }, prompt }`, with no lease to ack; if another agent holds a lease on that document, the poll waits instead. |
+| `POST` | `/api/agent/queue?path=...` | Bundle all open comments on a document and wake a waiting agent. Optional body `{ source }` (e.g. `"viewer"`, `"cli"`, or your router's name, up to 40 characters) is stored on the job and its `queued` event and returned as `source`. Repeated sends for the same document/recipient are coalesced and report the original batch's `source` with `deduplicated: true`; while that batch is leased, new or changed threads go into a follow-up batch instead. Resolving or deleting a comment removes it from queued batches, and a batch with no comments left is dropped. |
+| `POST` | `/api/agent/jobs/:jobId/ack` | With `{ leaseId }`, acknowledge and remove a completed leased batch, recording a `completed` event. A batch already dropped because all its comments were resolved acknowledges with `alreadyRemoved: true`. |
+| `GET` | `/api/agent/status?path=...` | Report queued batches, `unsent` open comments not in any batch, `sentCommentIds` (the comments queued or leased batches hold), and whether an agent is currently waiting. |
 
 On identity-enabled deployments, the poll request must authenticate through
 the same proxy as the reviewer. A batch is addressed to the identity that
 clicked the dispatch button, and document permissions are checked again when it
 is delivered.
+
+### Batching for a cron
+
+A router that reads the change feed on a schedule should dispatch on `queued`
+events rather than on each `created` comment: the reviewer's **Send** in the
+viewer writes `queued` with `source: "viewer"`, so the agent gets the whole
+batch once the reviewer is done.
+
+For reviewers who never press Send, a stateless cron can ask which documents
+are ready instead of tracking the feed:
+
+```bash
+# Pages with comments nobody has queued, quiet for 15 minutes or waiting over an hour
+curl -s "http://localhost:4747/api/documents?status=unsent&quietFor=900&maxWait=3600"
+html-comments list --status unsent --quiet-for 900 --max-wait 3600
+```
+
+A document is listed once its unsent threads have had no new comment or reply
+for `quietFor` seconds, or its oldest unsent thread is `maxWait` seconds old.
+Omit both to list every document with unsent comments. Queue each one with
+`html-comments queue <doc> --source router`; queued threads drop out of the
+list, so a missed or repeated cron run sends nothing twice.
 
 ### Publishing files (opt-in)
 
@@ -229,8 +284,11 @@ Off by default. Set `UPLOADS_ENABLED=1` to allow publishing and deleting files o
 
 | Method | Path | Description |
 | --- | --- | --- |
-| `PUT` | `/api/upload/<path>` | Write the raw request body to `<path>` (a real filename with extension, e.g. `docs/spec.html`). Parent directories are created. Overwriting is the update flow — the doc path, shared links, and comment threads all stay put. Send `X-Document-Modified-At` with the `modifiedAt` value from `/api/file` for conflict-safe edits; a newer file returns `409`. Responds `{ path, file, bytes, updated, visibility, modifiedAt }` — an identified first upload of a path claims ownership at `DEFAULT_VISIBILITY`, so check `visibility` to know whether the page needs sharing before its link works for others. |
+| `PUT` | `/api/upload/<path>` | Write the raw request body to `<path>` (a real filename with extension, e.g. `docs/spec.html`). Parent directories are created. Overwriting is the update flow — the doc path, shared links, and comment threads all stay put. Send `X-Document-Modified-At` with the `modifiedAt` value from `/api/file` for conflict-safe edits; a newer file returns `409` with `{ error, path, file, modifiedAt, lastWrite, rawUrl }`. `X-Upload-Source: editor\|cli` labels the write (default `upload`), and `X-Upload-Author` (URI-encoded) names the writer when no verified identity is present. A `cli` upload without `X-Document-Modified-At` is refused if the last write was an in-viewer edit, unless it sends `X-Upload-Force: 1`. The file being replaced is kept as a previous version. Responds `{ path, file, bytes, updated, visibility, modifiedAt, source, previousVersion }` — an identified first upload of a path claims ownership at `DEFAULT_VISIBILITY`, so check `visibility` to know whether the page needs sharing before its link works for others. |
 | `DELETE` | `/api/upload/<path>` | Delete a file (doc path or real filename). The comment store is kept, so re-uploading the same path restores its threads. |
+| `GET` | `/api/file/versions?path=...` | Previous versions, newest first: `{ path, file, modifiedAt, lastWrite, versions: [{ id, modifiedAt, bytes, source, author, replacedAt, replacedBy }] }`. Up to `VERSIONS_KEEP` (default 20) are kept per file under `<comments-dir>/versions/`. |
+| `GET` | `/api/file/versions/<id>/raw?path=...` | The content of one previous version. |
+| `POST` | `/api/file/versions/<id>/restore?path=...` | Make a previous version live again (source `restore`). The content it replaces is kept as a version too. |
 
 ```bash
 # Publish (or update) a page
@@ -240,7 +298,7 @@ curl -s -X PUT --data-binary @spec.html "http://localhost:4747/api/upload/docs/s
 for f in *.png; do curl -s -X PUT --data-binary "@$f" "http://localhost:4747/api/upload/shots/$f"; done
 ```
 
-Upload paths get the same traversal protection as everything else, must end in a supported extension, may not contain hidden (`.`-prefixed) segments, and are capped at `UPLOAD_MAX_BYTES` (default 20 MB). Writes are atomic (temp file + rename). Each upload/delete is logged with the client address.
+Upload paths get the same traversal protection as everything else, must end in a supported extension, may not contain hidden (`.`-prefixed) segments, and are capped at `UPLOAD_MAX_BYTES` (default 20 MB). Writes are atomic (temp file + rename). A write the server cannot make, such as into a folder it has no permission for, returns `500` with JSON `{ error, code, path }` (for example `code: "EACCES"`). Each upload/delete is logged with the client address.
 
 The same flag enables rename and archive:
 
@@ -293,8 +351,18 @@ curl -s "http://localhost:4747/api/updates?since=$SINCE" \
 - `HOST` (default `0.0.0.0`)
 - `UPLOADS_ENABLED` (default off) — enable the file upload/delete API (and the Upload button in the UI). When off, the served directory is never written to.
 - `UPLOAD_MAX_BYTES` (default `20971520`, 20 MB) — per-file upload size cap.
+- `VERSIONS_KEEP` (default `20`) — previous versions kept per file when an upload replaces it; `0` keeps none.
+- `NO_CACHE_PATHS` (default none) — comma-separated file paths relative to the served directory, e.g. `index.html,reports/latest.html`, that `/raw/` serves with `Cache-Control: no-store` (plus `Pragma: no-cache` and `Expires: 0`), for generated pages a browser must refetch on every load. Other files keep the default `Cache-Control: public, max-age=0`, which revalidates against the file's ETag.
 - `DEFAULT_VISIBILITY` (default `private`) — what a signed-in user's first upload of a path defaults to: `private` (only the uploader until they share it) or `everyone`. Only meaningful alongside `TRUST_IDENTITY_HEADER`; anonymous uploads have no owner and are always visible to everyone.
 - `TRUST_IDENTITY_HEADER` (default unset) — name of a request header carrying a verified identity, e.g. `X-Forwarded-Email` from an authenticating reverse proxy. When set, the header value stamps authorship on comments, replies, and uploads (overriding any client-supplied name — the UI shows the signed-in name and locks the field), appears in audit logs, `/api/root` reports it (with a derived home-folder suggestion, e.g. `eric.olson@corp.com` → `eric_olson`), and it is the identity that per-document [sharing](#sharing) is evaluated against. **Only set this when an auth proxy in front of the app strips inbound copies of the header** — otherwise any client can spoof it. Leave unset (the default) and authorship stays client-supplied exactly as before.
+
+### Hardening flags (opt-in)
+
+For deployments that serve sensitive documents behind an authenticating proxy. Each flag defaults to today's behavior. Values are parsed strictly: an unrecognized value stops startup with `{"fatal":"<code>"}` rather than leaving the flag silently off.
+
+- `REQUIRE_IDENTITY` (default `0`; `1` to enable) — identity fails closed. Requires `TRUST_IDENTITY_HEADER` (startup fails with `identity_header_unset` otherwise). Every request except `GET`/`HEAD` of exactly the root `/health` must carry one header line with one email-shaped value of at most 254 characters; anything else (missing, empty, repeated, a comma list, not an email, too long) gets `401 {"error":"identity_required"}` before the body is parsed or any route runs. The value is used unchanged (never trimmed or truncated) for authorship, sharing and events, and a client-supplied `author` is never used.
+- `COMMENT_TEXT_EDITS` (default `on`; `off` to disable) — a `PATCH /api/file/comments/:cid` body must be exactly one of `{"resolved": true|false}` (resolve or reopen), `{"anchor": {...}}` (reattach; the old anchor is kept in `previousAnchors` and a `reattached` event is recorded) or `{"deleted": false}` (restore). A body carrying `text` gets `403 {"error":"text_edits_disabled"}`; any other shape (an unknown key, two keys, `deleted: true`, an empty body) gets `400 {"error":"patch_shape"}`. Both are rejected before anything is read or written.
+- `LOG_MODE` (default unset; `counts` to enable) — nothing request-derived (body, path, query, identity, error message or stack) is written to stdout or stderr. A final error handler answers every error with a fixed code: `body_parse` (400), `body_too_large` (413), `bad_request` (400, e.g. an undecodable URL), `send_file` (404 or 500) or `internal` (500). Codes, plus `event_write` for a failed event-log append, are summed into one `{"errors":{"<code>":n}}` line on stderr per minute, only when something failed. Audit lines keep only the action (`{"audit":"upload"}`), startup prints `{"info":"listening"}`, and an uncaught exception or unhandled rejection prints `{"fatal":"uncaught_exception"}` / `{"fatal":"unhandled_rejection"}` and exits so the supervisor restarts the process.
 
 ## Deployment
 
@@ -334,6 +402,16 @@ Chart extension points for common setups:
 - **`comments.persistence.keepOnUninstall`** (default `true`) — annotates the comments PVC with `helm.sh/resource-policy: keep`, so `helm uninstall` leaves your comment data behind. Set to `false` if you want the PVC deleted with the release.
 
 Remember there is no built-in authentication (see below) — keep deployments on a private network or behind an authenticating proxy.
+
+### Building behind a private npm registry
+
+If npm must go through a private registry or proxy that needs credentials, pass an `.npmrc` (e.g. `registry=<url>` plus that registry's auth line) as a build secret:
+
+```bash
+docker build --secret id=npmrc,src="$HOME/.npmrc" -t html-comments .
+```
+
+The file is mounted only for the `npm ci` step and is never stored in an image layer. npm fetches the lockfile's packages from the configured registry and still checks their integrity hashes, so the installed dependencies are identical. The secret is optional: without it, packages come from the public registry as before.
 
 ### Writable deployments and agent access
 
