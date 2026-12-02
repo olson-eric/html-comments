@@ -15,6 +15,7 @@ fs.writeFileSync(path.join(ROOT, 'other.md'), '# Other\n\nMore copy.\n');
 fs.writeFileSync(path.join(ROOT, 'clean.md'), '# Clean\n\nNo comments.\n');
 fs.writeFileSync(path.join(ROOT, 'batch.md'), '# Batch\n\nLong review.\n');
 fs.writeFileSync(path.join(ROOT, 'quiet.md'), '# Quiet\n\nCron review.\n');
+fs.writeFileSync(path.join(ROOT, 'asks.md'), '# Asks\n\nManager review.\n');
 
 const { app } = require('../server.js');
 
@@ -400,6 +401,37 @@ test('review batches wake agents and remain durable until polled', async (t) => 
 
     const leased = await (await fetch(`${base}/api/agent/poll?path=quiet&timeout=1&lease=10`)).json();
     assert.strictEqual(leased.job.id, queued.id);
+    await fetch(`${base}/api/agent/jobs/${leased.job.id}/ack`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ leaseId: leased.job.lease.id }),
+    });
+  });
+
+  await t.test('a question is stored on the comment and tells the agent to answer, not edit', async () => {
+    const post = (body) =>
+      fetch(`${base}/api/file/comments?path=asks`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ anchor: { startIdx: 0, length: 4, quote: 'Asks' }, author: 'manager', ...body }),
+      });
+    assert.strictEqual((await post({ text: 'Why?', question: 'yes' })).status, 400);
+    const change = await (await post({ text: 'Shorten this' })).json();
+    assert.strictEqual(change.question, undefined);
+
+    // A page with only change requests gets no question instruction.
+    const plain = await (await fetch(`${base}/api/agent/poll?path=asks&timeout=1`)).json();
+    assert.doesNotMatch(plain.prompt, /questions/);
+
+    const question = await (await post({ text: 'Why this approach?', question: true })).json();
+    assert.strictEqual(question.question, true);
+    await fetch(`${base}/api/agent/queue?path=asks`, { method: 'POST' });
+    const status = await (await fetch(`${base}/api/agent/status?path=asks`)).json();
+    assert.deepStrictEqual(status.sentCommentIds.sort(), [change.id, question.id].sort());
+
+    const leased = await (await fetch(`${base}/api/agent/poll?path=asks&timeout=1&lease=10`)).json();
+    assert.deepStrictEqual(leased.job.comments.map((c) => c.question), [undefined, true]);
+    assert.match(leased.prompt, /"question": true are questions: answer them in a reply/);
     await fetch(`${base}/api/agent/jobs/${leased.job.id}/ack`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },

@@ -200,7 +200,7 @@ Documents restricted via sharing return 404 on every route (tree, file, comments
 | Method | Path | Body | Description |
 | --- | --- | --- | --- |
 | `GET` | `/api/file/comments?path=...&status=open\|resolved\|all\|deleted` | — | List comments. `all` still excludes soft-deleted threads; use `deleted` for the trash view. |
-| `POST` | `/api/file/comments?path=...` | `{ anchor, text, author? }` — anchor is `{ startIdx, length, quote?, contextBefore?, contextAfter? }` for text or `{ x, y, w, h, pageNumber?, pageWidth?, pageHeight?, imageWidth?, imageHeight?, imageSrc?, imageIndex?, imageOccurrence? }` for PDF/image regions; `pageNumber` is required for PDFs | Create a comment |
+| `POST` | `/api/file/comments?path=...` | `{ anchor, text, author?, question? }` — `question: true` asks the agent for an answer instead of an edit; anchor is `{ startIdx, length, quote?, contextBefore?, contextAfter? }` for text or `{ x, y, w, h, pageNumber?, pageWidth?, pageHeight?, imageWidth?, imageHeight?, imageSrc?, imageIndex?, imageOccurrence? }` for PDF/image regions; `pageNumber` is required for PDFs | Create a comment |
 | `POST` | `/api/file/comments/:cid/replies?path=...` | `{ text, author?, reopen? }` | Reply on a thread. A reply on a resolved thread reopens it unless its author is the one who resolved it (`resolvedBy`). `reopen: true\|false` overrides that rule. |
 | `POST` | `/api/file/comments/:cid/complete?path=...` | `{ text, author? }` | Atomically reply and resolve—the normal agent completion action |
 | `PATCH` | `/api/file/comments/:cid?path=...` | `{ resolved?: boolean, text?: string, anchor?: object, deleted?: false }` | Resolve/edit, manually re-attach with a replacement anchor, or restore a soft-deleted thread with `{ "deleted": false }` |
@@ -218,13 +218,18 @@ while true; do
 done
 ```
 
-Add as many comments as needed, then click the dispatch button in the viewer's
-comment panel. It adapts to whether an agent is listening:
+Add as many comments as needed, then click **Send N comments** in the viewer's
+comment panel. N counts the open comments not yet in a queued batch, and the
+button is the same for the document's owner and for reviewers: it queues them
+as one batch and wakes a waiting agent. To hand the page to an agent by hand,
+**Export → Copy agent instructions** copies CLI steps to paste into it; with
+nothing queued, the pasted `html-comments poll --path` returns the open
+comments at once.
 
-- **Send N to agent** (an agent is long-polling): queues the batch and wakes it.
-- **Copy for agent** (nobody is waiting): copies CLI instructions to paste into
-  any agent *and* queues the batch in the same click, so the pasted
-  `html-comments poll` returns the review immediately.
+Tick **Question** when adding a comment to ask for an answer rather than a
+change. The comment is stored with `question: true`, shown with a Question
+badge, and the agent is told to answer it in a reply and resolve it without
+editing the document.
 
 Repeated sends for the same document and recipient update the existing job
 rather than adding duplicates. If an agent already holds a lease on the
@@ -244,7 +249,7 @@ returned job and lease IDs. An expired lease makes the same job pollable again.
 | `GET` | `/api/agent/poll?path=docs/spec&timeout=25&lease=300` | Wait up to 30 seconds for and lease a review batch. With `path`, only that document is eligible; otherwise the oldest accessible batch is leased. Leases may be 1–3600 seconds. When `path` has nothing queued, its open comments return at once as `{ job: null, review: { path, file, comments }, prompt }`, with no lease to ack; if another agent holds a lease on that document, the poll waits instead. |
 | `POST` | `/api/agent/queue?path=...` | Bundle all open comments on a document and wake a waiting agent. Optional body `{ source }` (e.g. `"viewer"`, `"cli"`, or your router's name, up to 40 characters) is stored on the job and its `queued` event and returned as `source`. Repeated sends for the same document/recipient are coalesced and report the original batch's `source` with `deduplicated: true`; while that batch is leased, new or changed threads go into a follow-up batch instead. Resolving or deleting a comment removes it from queued batches, and a batch with no comments left is dropped. |
 | `POST` | `/api/agent/jobs/:jobId/ack` | With `{ leaseId }`, acknowledge and remove a completed leased batch, recording a `completed` event. A batch already dropped because all its comments were resolved acknowledges with `alreadyRemoved: true`. |
-| `GET` | `/api/agent/status?path=...` | Report queued batches, `unsent` open comments not in any batch, and whether an agent is currently waiting. |
+| `GET` | `/api/agent/status?path=...` | Report queued batches, `unsent` open comments not in any batch, `sentCommentIds` (the comments queued or leased batches hold), and whether an agent is currently waiting. |
 
 On identity-enabled deployments, the poll request must authenticate through
 the same proxy as the reviewer. A batch is addressed to the identity that

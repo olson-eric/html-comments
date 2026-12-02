@@ -23,7 +23,7 @@ const authorInput = document.getElementById('author');
 const sendToAgentBtn = document.getElementById('send-to-agent');
 const agentStatus = document.getElementById('agent-status');
 // Last /api/agent/status result, plus an error from the last dispatch, if any.
-const agentDispatch = { waiting: false, queued: 0, unsent: 0, note: '' };
+const agentDispatch = { waiting: false, queued: 0, sentIds: new Set(), note: '' };
 const nameDialog = document.getElementById('name-dialog');
 const nameForm = document.getElementById('name-form');
 const nameInput = document.getElementById('name-input');
@@ -213,6 +213,11 @@ exportBtn.addEventListener('click', () => {
 
 exportRaw.addEventListener('click', closeExportMenu);
 exportPdf.addEventListener('click', exportToPdf);
+document.getElementById('copy-agent-instructions').addEventListener('click', async () => {
+  closeExportMenu();
+  if (!state.meta) return;
+  flash((await copyText(agentInstructions())) ? 'Agent instructions copied' : 'Could not copy agent instructions');
+});
 
 document.addEventListener('click', (e) => {
   if (!exportMenu.hidden && !e.target.closest('.export-wrap')) closeExportMenu();
@@ -939,16 +944,12 @@ async function pollComments() {
   } catch {}
 }
 
-// One dispatch button. With an agent long-polling, it queues the open
-// comments and the agent picks them up. Otherwise it copies instructions to
-// paste into an agent and queues the batch in the same click, so the pasted
-// `poll` returns immediately instead of waiting for a second trip back here.
+// One fixed button for owners and reviewers alike: it queues the comments
+// not yet sent as one batch, and the `queued` event tells a router the batch
+// is ready. Instructions for pasting into an agent are in the Export menu.
 async function dispatchToAgent() {
   if (!state.meta) return;
-  const copyFirst = !agentDispatch.waiting;
-  // Start the clipboard write before any await: browsers only allow it during
-  // the click's user activation, which a network round trip can outlast.
-  const copied = copyFirst ? copyText(agentInstructions()) : null;
+  const count = unsentCount();
   sendToAgentBtn.disabled = true;
   let queued = false;
   let error = 'Failed to queue';
@@ -962,15 +963,12 @@ async function dispatchToAgent() {
     if (res.ok) queued = true;
     else error = data.error || error;
   } catch {}
-  if (queued) agentDispatch.queued = Math.max(agentDispatch.queued, 1);
-  agentDispatch.note = queued ? '' : error;
-  if (copied && !(await copied)) {
-    flash(queued ? 'Feedback queued, but copying instructions failed' : 'Could not copy agent instructions');
-  } else if (copied) {
-    flash(queued ? 'Instructions copied — paste them into your agent' : 'Instructions copied, but queueing failed');
-  } else if (queued) {
-    flash('Feedback sent to agent');
+  if (queued) {
+    agentDispatch.queued = Math.max(agentDispatch.queued, 1);
+    for (const comment of state.comments) if (!comment.resolved) agentDispatch.sentIds.add(comment.id);
+    flash(`Sent ${count} ${count === 1 ? 'comment' : 'comments'}`);
   }
+  agentDispatch.note = queued ? '' : error;
   updateAgentDispatch();
   pollAgentStatus();
 }
@@ -1013,20 +1011,23 @@ function shellQuote(value) {
   return `'${String(value).replace(/'/g, `'"'"'`)}'`;
 }
 
+// Open comments that no queued or leased batch holds. Counted locally so a
+// new comment shows up at once, with the sent set refreshed by each poll.
+function unsentCount() {
+  return state.comments.filter((comment) => !comment.resolved && !agentDispatch.sentIds.has(comment.id)).length;
+}
+
 function updateAgentDispatch() {
-  const count = state.comments.filter((comment) => !comment.resolved).length;
-  const { waiting, queued, unsent, note } = agentDispatch;
-  sendToAgentBtn.disabled = count === 0;
-  sendToAgentBtn.textContent = waiting && count ? `Send ${count} to agent` : 'Copy for agent';
-  sendToAgentBtn.title = waiting
-    ? 'Queue the open comments for the waiting agent'
-    : 'Copy instructions to paste into an agent, and queue the open comments for it';
+  const open = state.comments.filter((comment) => !comment.resolved).length;
+  const unsent = unsentCount();
+  const { waiting, queued, note } = agentDispatch;
+  sendToAgentBtn.disabled = unsent === 0;
+  sendToAgentBtn.textContent = unsent ? `Send ${unsent} ${unsent === 1 ? 'comment' : 'comments'}` : 'Send comments';
   if (note) agentStatus.textContent = note;
-  else if (!count) agentStatus.textContent = 'No open comments';
-  // Comments added after the last send wait for the next one, so say so.
-  else if (queued && unsent) agentStatus.textContent = `Queued · ${unsent} newer not sent`;
-  else if (queued) agentStatus.textContent = waiting ? 'Queued · agent waiting' : 'Queued · waiting for an agent to poll';
-  else agentStatus.textContent = waiting ? 'Agent waiting' : 'No agent waiting';
+  else if (!open) agentStatus.textContent = 'No open comments';
+  else if (queued) agentStatus.textContent = unsent ? 'Earlier comments sent' : 'Sent · waiting for the agent';
+  else if (!unsent) agentStatus.textContent = 'All comments sent';
+  else agentStatus.textContent = waiting ? 'Agent waiting' : '';
 }
 
 async function pollAgentStatus() {
@@ -1036,7 +1037,7 @@ async function pollAgentStatus() {
     const status = await res.json();
     agentDispatch.waiting = Boolean(status.agentWaiting);
     agentDispatch.queued = status.queued || 0;
-    agentDispatch.unsent = status.unsent || 0;
+    agentDispatch.sentIds = new Set(status.sentCommentIds || []);
     updateAgentDispatch();
   } catch {}
 }
@@ -2293,7 +2294,7 @@ function openComposerForNewComment(anchor) {
   composer.querySelector('[data-action="save"]').addEventListener('click', async () => {
     const text = ta.value.trim();
     if (!text) return;
-    await createComment(anchor, text);
+    await createComment(anchor, text, composer.querySelector('[data-field="question"]').checked);
     host.remove();
     state.pendingAnchor = null;
     clearDraftRegion();
@@ -2303,11 +2304,11 @@ function openComposerForNewComment(anchor) {
   ta.focus();
 }
 
-async function createComment(anchor, text) {
+async function createComment(anchor, text, question = false) {
   const res = await fetch(`api/file/comments${apiQS}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ anchor, text, author: authorInput.value || 'Anonymous' }),
+    body: JSON.stringify({ anchor, text, author: authorInput.value || 'Anonymous', ...(question ? { question } : {}) }),
   });
   if (!res.ok) {
     flash('Failed to create comment');
@@ -2626,6 +2627,7 @@ function renderThread(comment) {
     <div class="thread-quote">${quoteHtml}${orphaned ? '<span class="orphan-badge">text changed</span>' : ''}${deleted ? '<span class="deleted-badge">deleted</span>' : ''}</div>
     <div class="thread-meta">
       <strong>${escapeHtml(comment.author)}</strong>
+      ${comment.question ? '<span class="question-badge" title="The agent answers in a reply instead of editing">Question</span>' : ''}
       <span>${formatDate(comment.createdAt)}</span>
     </div>
   `;

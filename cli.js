@@ -265,16 +265,19 @@ async function main() {
         lease: leaseValue,
       });
       // The structured review is sufficient; omit the server's duplicate prose prompt.
+      const questions = (result?.job || result?.review)?.comments?.some((comment) => comment.question)
+        ? ' Comments with "question": true ask for an answer: reply and resolve without editing the document.'
+        : '';
       if (result?.job) {
         return output({
           review: result.job,
-          next_step: 'Apply each comment, then reply and resolve its thread. Finally run `html-comments ack <job-id> <lease-id>`.',
+          next_step: 'Apply each comment, then reply and resolve its thread. Finally run `html-comments ack <job-id> <lease-id>`.' + questions,
         });
       }
       if (result?.review) {
         return output({
           review: result.review,
-          next_step: 'Apply each comment, then reply and resolve its thread. Nothing was queued, so there is nothing to ack.',
+          next_step: 'Apply each comment, then reply and resolve its thread. Nothing was queued, so there is nothing to ack.' + questions,
         });
       }
     }

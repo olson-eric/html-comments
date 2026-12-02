@@ -807,6 +807,9 @@ function agentPrompt(job) {
   return [
     `${job.lease ? 'Review feedback was sent for' : 'Open comments on'} ${job.path} (${job.file}).`,
     'Address each comment below. After making changes, reply to each thread and resolve it through the html-comments API.',
+    ...(job.comments.some((comment) => comment.question)
+      ? ['Comments with "question": true are questions: answer them in a reply and resolve them. Do not edit the document for them.']
+      : []),
     ...(job.lease
       ? [`When finished, acknowledge this job with POST /api/agent/jobs/${job.id}/ack and { "leaseId": "${job.lease.id}" }.`]
       : ['Nothing was queued, so there is no job to acknowledge.']),
@@ -1206,10 +1209,13 @@ router.get('/api/agent/status', (req, res) => {
   if (!f) return res.status(404).json({ error: 'not found' });
   if (!requireReadable(req, res, f.rel)) return;
   const identity = identityFor(req);
-  const queued = readAgentQueue().filter((job) => job.file === f.rel && agentCanReceive(job, identity)).length;
+  const jobs = readAgentQueue();
+  const queued = jobs.filter((job) => job.file === f.rel && agentCanReceive(job, identity)).length;
   const waiting = [...agentWaiters].some((waiter) => normIdentity(waiter.identity) === normIdentity(identity));
-  const unsent = unsentComments(f.rel).length;
-  res.json({ path: f.doc, file: f.rel, queued, unsent, agentWaiting: waiting });
+  const unsent = unsentComments(f.rel, jobs).length;
+  // Lets the viewer count unsent comments as they are added, between polls.
+  const sentCommentIds = [...new Set(jobs.filter((job) => job.file === f.rel).flatMap((job) => job.comments.map((c) => c.id)))];
+  res.json({ path: f.doc, file: f.rel, queued, unsent, sentCommentIds, agentWaiting: waiting });
 });
 
 // Snapshot all currently open threads into one durable job. Comments can keep
@@ -1373,8 +1379,9 @@ router.post('/api/file/comments', (req, res) => {
   const f = resolveFile(req.query.path);
   if (!f) return res.status(404).json({ error: 'not found' });
   if (!requireReadable(req, res, f.rel)) return;
-  const { anchor, text, author } = req.body || {};
+  const { anchor, text, author, question } = req.body || {};
   if (!anchor || typeof anchor !== 'object') return res.status(400).json({ error: 'anchor required' });
+  if (question !== undefined && typeof question !== 'boolean') return res.status(400).json({ error: 'question must be a boolean' });
   const stored = normalizeAnchor(anchor, f.kind);
   if (!stored) {
     return res.status(400).json({
@@ -1390,6 +1397,8 @@ router.post('/api/file/comments', (req, res) => {
     anchor: stored,
     text,
     author: authorFrom(req, author),
+    // A question asks the agent for an answer in a reply, not an edit.
+    ...(question ? { question: true } : {}),
     resolved: false,
     createdAt: new Date().toISOString(),
     replies: [],
