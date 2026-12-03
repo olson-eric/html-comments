@@ -1,5 +1,5 @@
 {
-  "name": "html-comments",
+  "name": "@olson-eric/html-comments",
   "version": "0.1.0",
   "description": "Render HTML, markdown, JSON, PDF, and image files with Google-Docs-style inline comments and an agent API.",
   "main": "server.js",

@@ -1,7 +1,7 @@
 # Default values for html-comments.
 
 image:
-  repository: html-comments
+  repository: ghcr.io/olson-eric/html-comments
   # Defaults to the chart's appVersion when empty.
   tag: ""
   pullPolicy: IfNotPresent

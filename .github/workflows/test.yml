@@ -5,6 +5,9 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   test:
     name: test (node ${{ matrix.node }})
@@ -26,8 +29,8 @@ jobs:
       - run: npm test
 
   docker:
-    # The image runs on node:22-alpine (see Dockerfile).
-    name: docker (node 22)
+    # The image runs on node:24-alpine (see Dockerfile).
+    name: docker (node 24)
     runs-on: ubuntu-latest
     env:
       # A dummy npm token that must never reach the image. Search for all of
@@ -48,6 +51,11 @@ jobs:
           done
           docker stop plain
           [ "$status" = 200 ] || { docker logs plain; exit 1; }
+      - name: Check the image has no native Node binaries
+        # Nothing in the lockfile ships native code; keep it that way.
+        run: |
+          found=$(docker run --rm html-comments:plain find node_modules -name '*.node')
+          [ -z "$found" ] || { echo "Native binaries in the image: $found"; exit 1; }
       # Start the next build from an empty build cache so npm ci really runs
       # with the secret instead of reusing the layer and download cache above.
       - name: Clear the build cache
