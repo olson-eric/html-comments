@@ -21,7 +21,7 @@ jobs:
   image:
     runs-on: ubuntu-latest
     permissions:
-      contents: read
+      contents: write # create the GitHub release
       packages: write # push to GHCR
       id-token: write # Sigstore keyless signing and attestations
       attestations: write
@@ -87,29 +87,76 @@ jobs:
           push-to-registry: true
           create-storage-record: false
 
-      # A CycloneDX SBOM of what the image ships, for scanners such as
-      # Nexus IQ and Xray that prefer CycloneDX: the npm packages (the flags
+      # SBOMs of what the image and the source tarball ship, in CycloneDX
+      # (preferred by Nexus IQ and Xray) and SPDX: the npm packages (the flags
       # match the Dockerfile's npm ci) plus the vendored PDF.js, which isn't
       # in the lockfile. Its version comes from public/vendor/pdfjs/README.md.
-      - name: Generate the CycloneDX SBOM
+      - name: Generate the SBOMs
         run: |
           pdfjs=$(sed -n 's/.*`pdfjs-dist@\([0-9][0-9.]*\)`.*/\1/p' public/vendor/pdfjs/README.md | head -1)
           [ -n "$pdfjs" ] || { echo "No pdfjs-dist version in public/vendor/pdfjs/README.md"; exit 1; }
+          mkdir dist
           npm sbom --sbom-format cyclonedx --omit dev --package-lock-only \
             | jq --arg v "$pdfjs" '.components += [{
                 type: "library", name: "pdfjs-dist", version: $v,
                 "bom-ref": ("pdfjs-dist@" + $v), purl: ("pkg:npm/pdfjs-dist@" + $v),
                 licenses: [{ license: { id: "Apache-2.0" } }],
                 description: "Vendored in public/vendor/pdfjs (browser build and wasm decoders)"
-              }]' > sbom.cdx.json
+              }]' > "dist/html-comments-${VERSION}.cdx.json"
+          npm sbom --sbom-format spdx --omit dev --package-lock-only \
+            | jq --arg v "$pdfjs" '("SPDXRef-Package-pdfjs-dist-" + $v) as $id
+                | .packages += [{
+                    name: "pdfjs-dist", SPDXID: $id, versionInfo: $v,
+                    downloadLocation: ("https://registry.npmjs.org/pdfjs-dist/-/pdfjs-dist-" + $v + ".tgz"),
+                    filesAnalyzed: false, licenseDeclared: "Apache-2.0",
+                    description: "Vendored in public/vendor/pdfjs (browser build and wasm decoders)",
+                    externalRefs: [{ referenceCategory: "PACKAGE-MANAGER", referenceType: "purl",
+                                     referenceLocator: ("pkg:npm/pdfjs-dist@" + $v) }]
+                  }]
+                | .relationships += [{ spdxElementId: $id, relatedSpdxElement: .documentDescribes[0],
+                                       relationshipType: "DEPENDENCY_OF" }]' \
+            > "dist/html-comments-${VERSION}.spdx.json"
 
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-name: ${{ env.IMAGE }}
           subject-digest: ${{ steps.build.outputs.digest }}
-          sbom-path: sbom.cdx.json
+          sbom-path: dist/html-comments-${{ env.VERSION }}.cdx.json
           push-to-registry: true
           create-storage-record: false
+
+      # Release files for reviewers and air-gapped installs: the tagged
+      # source (git archive, so it includes package-lock.json for npm ci),
+      # both SBOMs, and SHA256SUMS covering them. SHA256SUMS is signed with
+      # cosign (keyless), and every file gets GitHub build provenance. See
+      # "Verifying a release" in the README.
+      - name: Package the release files
+        run: |
+          git archive --format=tar.gz --prefix="html-comments-${VERSION}/" \
+            -o "dist/html-comments-${VERSION}-src.tar.gz" HEAD
+          (cd dist && sha256sum -- * > SHA256SUMS && cat SHA256SUMS)
+
+      - name: Sign SHA256SUMS with cosign (keyless)
+        run: cosign sign-blob --yes --bundle dist/SHA256SUMS.sigstore.json dist/SHA256SUMS
+
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-checksums: dist/SHA256SUMS
+
+      - name: Create the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          {
+            echo "Container image: \`${IMAGE}:${VERSION}\`"
+            echo
+            echo "Digest: \`${IMAGE}@${DIGEST}\`"
+            echo
+            echo "The image is signed with cosign and carries SLSA provenance and SBOM attestations. SHA256SUMS covers the files below and is signed with cosign; every file has GitHub build provenance. See [Verifying a release](https://github.com/${GITHUB_REPOSITORY}/blob/${GITHUB_REF_NAME}/README.md#verifying-a-release) and the [changelog](https://github.com/${GITHUB_REPOSITORY}/blob/${GITHUB_REF_NAME}/CHANGELOG.md)."
+          } > notes.md
+          gh release create "$GITHUB_REF_NAME" dist/* --verify-tag \
+            --title "html-comments ${VERSION}" --notes-file notes.md
 
       - name: Summary
         env:

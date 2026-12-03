@@ -2,7 +2,13 @@
 
 Notable changes to html-comments. Versions follow [Semantic Versioning](https://semver.org/). Each release is a `vX.Y.Z` git tag that matches `version` in `package.json` and `appVersion` in the Helm chart; pushing the tag builds and publishes the signed image `ghcr.io/olson-eric/html-comments:X.Y.Z`.
 
-## 0.1.0 (unreleased)
+## Unreleased
+
+- Each GitHub release attaches the tagged source tarball, CycloneDX and SPDX SBOMs, and a `SHA256SUMS` signed with cosign, all with GitHub build provenance. The release notes give the image digest.
+- An OpenSSF Scorecard workflow runs weekly and on every push to main; its badge is in the README.
+- Release images are tagged only with their version, with no `:latest`. The 0.1.0 image also has a `:latest` tag, which won't move.
+
+## 0.1.0 (2026-12-03)
 
 First tagged release.
 
