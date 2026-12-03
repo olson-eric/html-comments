@@ -1,5 +1,7 @@
 # html-comments
 
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/olson-eric/html-comments/badge)](https://scorecard.dev/viewer/?uri=github.com/olson-eric/html-comments)
+
 Point this service at a directory of `.html`, `.md`, `.json`, `.jsonl`, PDF, and image files and get a browser for them with Google-Docs-style inline commenting. Reviewers leave comments by selecting text or drawing a box on an image or PDF page; an agent reads/replies/resolves comments through a JSON API.
 
 Built for reviewing artifacts produced by coding agents — design docs, feature mockups, workflow diagrams, UI screenshots, etc.
@@ -421,9 +423,15 @@ Remember there is no built-in authentication (see below) — keep deployments on
 
 Each `vX.Y.Z` tag publishes `ghcr.io/olson-eric/html-comments:X.Y.Z` (linux/amd64 and linux/arm64) from [`.github/workflows/release.yml`](.github/workflows/release.yml). There is no `:latest` tag. The chart's default `image.repository` points at this image and its tag defaults to the chart's `appVersion`. To mirror it into an internal registry (Nexus, Artifactory, Harbor, ECR, …), copy it by digest, for example with `crane copy` or `skopeo copy --all`, so the signature and attestations still match. Then set `image.repository` to the mirror.
 
-#### Verifying a release image
+Each release on the [Releases page](https://github.com/olson-eric/html-comments/releases) also carries files for reviewers and air-gapped installs:
 
-Use the digest from the release workflow's summary or `crane digest ghcr.io/olson-eric/html-comments:X.Y.Z`, and pin deployments to it (`image@sha256:…`).
+- `html-comments-X.Y.Z-src.tar.gz`: the tagged source, including `package-lock.json`, so `npm ci` installs the exact pinned dependencies (from a registry mirror when offline).
+- `html-comments-X.Y.Z.cdx.json` and `html-comments-X.Y.Z.spdx.json`: CycloneDX and SPDX SBOMs of the runtime dependencies, including the vendored PDF.js. The CycloneDX one is the same SBOM attested on the image.
+- `SHA256SUMS`, covering those files, and `SHA256SUMS.sigstore.json`, its cosign signature bundle.
+
+#### Verifying a release
+
+For the image, use the digest from the release notes or `crane digest ghcr.io/olson-eric/html-comments:X.Y.Z`, and pin deployments to it (`image@sha256:…`). from the release workflow's summary or `crane digest ghcr.io/olson-eric/html-comments:X.Y.Z`, and pin deployments to it (`image@sha256:…`).
 
 ```bash
 IMAGE=ghcr.io/olson-eric/html-comments@sha256:<digest>
@@ -440,6 +448,21 @@ gh attestation verify "oci://$IMAGE" --repo olson-eric/html-comments \
 
 # BuildKit's SPDX SBOM and provenance, stored with the image
 docker buildx imagetools inspect "$IMAGE" --format '{{ json .SBOM }}'
+```
+
+For the release files, download them into one directory along with `SHA256SUMS` and `SHA256SUMS.sigstore.json`. The bundle carries its certificate and transparency-log proof, so the only other input `cosign verify-blob` needs is Sigstore's trusted root. Online, cosign fetches it. On an air-gapped machine, bring it across with the files: after any online cosign verification it is cached at `~/.sigstore/root/tuf-repo-cdn.sigstore.dev/targets/trusted_root.json`. Then add `--trusted-root trusted_root.json` to the command below.
+
+```bash
+# SHA256SUMS was signed by this repo's release workflow from a version tag
+cosign verify-blob SHA256SUMS --bundle SHA256SUMS.sigstore.json \
+  --certificate-identity-regexp '^https://github.com/olson-eric/html-comments/\.github/workflows/release\.yml@refs/tags/v' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+
+# Every file matches it
+sha256sum -c SHA256SUMS
+
+# Optional, needs network access: GitHub build provenance for each file
+gh attestation verify html-comments-X.Y.Z-src.tar.gz --repo olson-eric/html-comments
 ```
 
 ### Building behind a private npm registry
