@@ -427,11 +427,12 @@ Each release on the [Releases page](https://github.com/olson-eric/html-comments/
 
 - `html-comments-X.Y.Z-src.tar.gz`: the tagged source, including `package-lock.json`, so `npm ci` installs the exact pinned dependencies (from a registry mirror when offline).
 - `html-comments-X.Y.Z.cdx.json` and `html-comments-X.Y.Z.spdx.json`: CycloneDX and SPDX SBOMs of the runtime dependencies, including the vendored PDF.js. The CycloneDX one is the same SBOM attested on the image.
+- `THIRD_PARTY_NOTICES.md`: the license text of every bundled dependency, npm and vendored. The image carries the same file at `/app/THIRD_PARTY_NOTICES.md`. To regenerate it from a checkout, run `npm ci --omit=dev && node scripts/third-party-notices.js`.
 - `SHA256SUMS`, covering those files, and `SHA256SUMS.sigstore.json`, its cosign signature bundle.
 
 #### Verifying a release
 
-For the image, use the digest from the release notes or `crane digest ghcr.io/olson-eric/html-comments:X.Y.Z`, and pin deployments to it (`image@sha256:…`). from the release workflow's summary or `crane digest ghcr.io/olson-eric/html-comments:X.Y.Z`, and pin deployments to it (`image@sha256:…`).
+For the image, use the digest from the release notes or `crane digest ghcr.io/olson-eric/html-comments:X.Y.Z`, and pin deployments to it (`image@sha256:…`).
 
 ```bash
 IMAGE=ghcr.io/olson-eric/html-comments@sha256:<digest>

@@ -56,6 +56,11 @@ jobs:
         run: |
           found=$(docker run --rm html-comments:plain find node_modules -name '*.node')
           [ -z "$found" ] || { echo "Native binaries in the image: $found"; exit 1; }
+      - name: Check the image carries third-party notices
+        run: |
+          docker run --rm html-comments:plain cat THIRD_PARTY_NOTICES.md > notices.md
+          grep -q '^## express@' notices.md
+          grep -q '^## pdfjs-dist@.*vendored' notices.md
       # Start the next build from an empty build cache so npm ci really runs
       # with the secret instead of reusing the layer and download cache above.
       - name: Clear the build cache

@@ -25,6 +25,10 @@ RUN --mount=type=secret,id=npmrc,target=/root/.npmrc,required=false \
 COPY server.js LICENSE README.md ./
 COPY public/ ./public/
 
+# License texts of every bundled dependency, npm and vendored, for reviewers.
+COPY scripts/third-party-notices.js ./scripts/
+RUN node scripts/third-party-notices.js > THIRD_PARTY_NOTICES.md && rm -r scripts
+
 # /content is the served directory (mount your files here, read-only is fine);
 # /comments holds the comment JSON and must be writable.
 RUN mkdir -p /content /comments && chown node:node /content /comments
