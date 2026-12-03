@@ -7,6 +7,7 @@ Notable changes to html-comments. Versions follow [Semantic Versioning](https://
 - `THIRD_PARTY_NOTICES.md`, generated from the lockfile and `public/vendor`, carries the license text of every bundled dependency, including the vendored PDF.js. It ships in the image at `/app/THIRD_PARTY_NOTICES.md` and as a release file.
 - The Helm chart is published as a signed OCI artifact at `oci://ghcr.io/olson-eric/charts/html-comments`, with GitHub build provenance. Its version now tracks the release tag (the source chart moves from 0.2.0, which was never published, to 0.1.0), and the release sets `image.digest` so it deploys exactly the signed image. A new `image.digest` value pins the image by digest.
 - Each release attaches an air-gapped bundle: the signed image with its signature and attestations (`cosign save` OCI layout) and the source with production `node_modules` installed. The README's "Air-gapped install" section covers verifying and loading them offline.
+- Added `docs/SECURITY-REVIEW.md`, a one-page guide for security reviewers: network and filesystem access, dependencies, install channels, and verification.
 - Each GitHub release attaches the tagged source tarball, CycloneDX and SPDX SBOMs, and a `SHA256SUMS` signed with cosign, all with GitHub build provenance. The release notes give the image digest.
 - An OpenSSF Scorecard workflow runs weekly and on every push to main; its badge is in the README.
 - Release images are tagged only with their version, with no `:latest`. The 0.1.0 image also has a `:latest` tag, which won't move.
