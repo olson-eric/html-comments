@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 # Pinned by digest so the base image can't change underneath the tag;
-# Dependabot bumps the digest when node:22-alpine is updated.
-FROM node:22-alpine@sha256:0a7108bf6c7bf5de370ffb1a3ed6be93d405b43ff159f681a8d18c0e2bc2e402
+# Dependabot bumps the digest when node:24-alpine is updated.
+FROM node:24-alpine@sha256:da569d43a16b0fb87cfd57abdbf55e8bf7175a19683ebca4328bbddb68061a4c
 
 ENV NODE_ENV=production \
     PORT=4747 \
@@ -16,9 +16,11 @@ COPY package.json package-lock.json ./
 # through a private registry or proxy. The file is mounted only for this step
 # and never stored in a layer; the cache mount keeps npm's download cache out
 # of the image too. Without the secret, packages come from the public registry.
+# The repo's .npmrc isn't copied in, so --ignore-scripts repeats its
+# ignore-scripts=true: no install scripts run.
 RUN --mount=type=secret,id=npmrc,target=/root/.npmrc,required=false \
     --mount=type=cache,target=/root/.npm \
-    npm ci --omit=dev
+    npm ci --omit=dev --ignore-scripts
 
 COPY server.js LICENSE README.md ./
 COPY public/ ./public/

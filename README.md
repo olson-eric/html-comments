@@ -21,11 +21,13 @@ html-comments isn't published to npm; run it from a clone. It needs Node.js 22 o
 
 ```bash
 git clone https://github.com/olson-eric/html-comments
-cd html-comments && npm install
+cd html-comments && npm ci
 npm start -- /path/to/your/files
 ```
 
 With no directory, it serves the sample `html/` folder in this repo. Prefer Docker? See [Deployment](#deployment).
+
+`npm ci` installs exactly what `package-lock.json` pins and checks every package's integrity hash. Don't run `npx html-comments` outside the clone: the unscoped `html-comments` name on npm belongs to an unrelated package. If this project is published to npm, it will be as `@olson-eric/html-comments`.
 
 Then open `http://localhost:4747` and you'll see a file tree. Click a file to open it in the viewer, select text or drag a box on an image/PDF page, and leave comments.
 
@@ -414,6 +416,31 @@ Chart extension points for common setups:
 - **`comments.persistence.keepOnUninstall`** (default `true`) — annotates the comments PVC with `helm.sh/resource-policy: keep`, so `helm uninstall` leaves your comment data behind. Set to `false` if you want the PVC deleted with the release.
 
 Remember there is no built-in authentication (see below) — keep deployments on a private network or behind an authenticating proxy.
+
+### Release images
+
+Each `vX.Y.Z` tag publishes `ghcr.io/olson-eric/html-comments:X.Y.Z` (linux/amd64 and linux/arm64) from [`.github/workflows/release.yml`](.github/workflows/release.yml). There is no `:latest` tag. The chart's default `image.repository` points at this image and its tag defaults to the chart's `appVersion`. To mirror it into an internal registry (Nexus, Artifactory, Harbor, ECR, …), copy it by digest, for example with `crane copy` or `skopeo copy --all`, so the signature and attestations still match. Then set `image.repository` to the mirror.
+
+#### Verifying a release image
+
+Use the digest from the release workflow's summary or `crane digest ghcr.io/olson-eric/html-comments:X.Y.Z`, and pin deployments to it (`image@sha256:…`).
+
+```bash
+IMAGE=ghcr.io/olson-eric/html-comments@sha256:<digest>
+
+# cosign signature: built by this repo's release workflow from a version tag
+cosign verify "$IMAGE" \
+  --certificate-identity-regexp '^https://github.com/olson-eric/html-comments/\.github/workflows/release\.yml@refs/tags/v' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+
+# SLSA build provenance and the CycloneDX SBOM attestation
+gh attestation verify "oci://$IMAGE" --repo olson-eric/html-comments
+gh attestation verify "oci://$IMAGE" --repo olson-eric/html-comments \
+  --predicate-type https://cyclonedx.org/bom
+
+# BuildKit's SPDX SBOM and provenance, stored with the image
+docker buildx imagetools inspect "$IMAGE" --format '{{ json .SBOM }}'
+```
 
 ### Building behind a private npm registry
 

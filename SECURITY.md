@@ -1,0 +1,22 @@
+# Security policy
+
+## Supported versions
+
+Security fixes go into the latest release. Before 1.0, that means the newest `0.x` minor version; upgrade to it to get fixes.
+
+## Reporting a vulnerability
+
+Please report vulnerabilities privately through GitHub's private vulnerability reporting: open the repository's **Security** tab and choose **Report a vulnerability** (<https://github.com/olson-eric/html-comments/security/advisories/new>). Don't open a public issue.
+
+Include the affected version or commit, how to reproduce the problem, and its impact. You can expect an acknowledgement within 5 business days and an assessment within 14 days. Fixes are released as a new version and announced in a GitHub security advisory and the [changelog](CHANGELOG.md).
+
+## Threat model
+
+html-comments has no built-in authentication. It is meant to run on a private network or behind an authenticating proxy that sets a trusted identity header. HTML you serve runs its scripts in a sandboxed iframe on the app's origin, so serve only content you trust. The [Security notes](README.md#security-notes) and [Writable deployments and agent access](README.md#writable-deployments-and-agent-access) sections of the README describe the trust boundaries in detail. Problems that depend on deploying without that boundary, such as unauthenticated access on a public network, are expected behavior, not vulnerabilities.
+
+## Supply chain
+
+- Dependencies are pinned in `package-lock.json` with sha512 integrity hashes, and install scripts are disabled (`ignore-scripts` in `.npmrc` and the Dockerfile). Nothing ships native code.
+- PDF.js is vendored unmodified in `public/vendor/pdfjs`; its [README](public/vendor/pdfjs/README.md) records the upstream version, file hashes, and licenses. Dependabot doesn't watch it, so its updates follow Mozilla's security advisories.
+- The container base image is pinned by digest, and GitHub Actions are pinned to full commit SHAs. Dependabot keeps all three up to date.
+- Release images are built by GitHub Actions from a version tag. Each one is signed with Sigstore cosign and carries SLSA build provenance and SBOM attestations. See [Verifying a release image](README.md#verifying-a-release-image).
