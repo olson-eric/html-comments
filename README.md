@@ -483,6 +483,44 @@ sha256sum -c SHA256SUMS
 gh attestation verify html-comments-X.Y.Z-src.tar.gz --repo olson-eric/html-comments
 ```
 
+### Air-gapped install
+
+Each release attaches everything an isolated network needs, all covered by the signed `SHA256SUMS`:
+
+- `html-comments-X.Y.Z-image.oci.tar` (about 130 MB): the image for linux/amd64 and linux/arm64 together with its cosign signature and attestations, as an OCI layout written by `cosign save`.
+- `html-comments-X.Y.Z-offline.tar.gz`: the tagged source with its production `node_modules` already installed, for running without containers.
+- `html-comments-X.Y.Z.tgz`: the Helm chart, on releases that publish it.
+
+On a connected machine, download those files, `SHA256SUMS`, `SHA256SUMS.sigstore.json`, and Sigstore's trusted root (`~/.sigstore/root/tuf-repo-cdn.sigstore.dev/targets/trusted_root.json`, present after any online cosign verification), and carry them across. On the isolated side:
+
+```bash
+# 1. Verify the files (no network needed)
+cosign verify-blob SHA256SUMS --bundle SHA256SUMS.sigstore.json --trusted-root trusted_root.json \
+  --certificate-identity-regexp '^https://github.com/olson-eric/html-comments/\.github/workflows/release\.yml@refs/tags/v' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+sha256sum -c SHA256SUMS
+
+# 2a. Into an internal registry, with the signature, then verify it there offline
+mkdir image && tar -xf html-comments-X.Y.Z-image.oci.tar -C image
+cosign load --dir image registry.internal/html-comments
+cosign verify --offline --trusted-root trusted_root.json registry.internal/html-comments@sha256:<digest> \
+  --certificate-identity-regexp '^https://github.com/olson-eric/html-comments/\.github/workflows/release\.yml@refs/tags/v' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+
+# 2b. Or onto a single Docker host: docker load prints the image ID; tag it
+docker load -i html-comments-X.Y.Z-image.oci.tar
+docker tag sha256:<digest> html-comments:X.Y.Z
+
+# 3. Kubernetes, from the internal registry
+helm install html-comments ./html-comments-X.Y.Z.tgz --set image.repository=registry.internal/html-comments
+
+# Or without containers (Node.js 22 or newer)
+tar -xzf html-comments-X.Y.Z-offline.tar.gz
+node html-comments-X.Y.Z/cli.js serve /path/to/your/files
+```
+
+The image digest (`sha256:<digest>`) is in the release notes and stays the same after `cosign load`, so deployments can pin it. The app makes no outbound network calls at runtime, so nothing else needs to cross the gap.
+
 ### Building behind a private npm registry
 
 If npm must go through a private registry or proxy that needs credentials, pass an `.npmrc` (e.g. `registry=<url>` plus that registry's auth line) as a build secret:

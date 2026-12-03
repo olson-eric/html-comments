@@ -161,6 +161,27 @@ jobs:
           subject-digest: ${{ steps.chart.outputs.digest }}
           push-to-registry: true
           create-storage-record: false
+      # Air-gapped installs. cosign save writes the image (both platforms)
+      # with its signature and attestations as an OCI layout; on the far side
+      # `cosign load` pushes all of it into an internal registry and `docker
+      # load` reads it on a single host. The offline tarball is the tagged
+      # source with production node_modules, runnable with node alone. If an
+      # earlier step packaged the Helm chart into chart/, it goes in too.
+      # Everything lands in dist/, so SHA256SUMS covers it. See "Air-gapped
+      # install" in the README.
+      - name: Build the air-gapped bundle
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          mkdir -p dist
+          cosign save --dir image "${IMAGE}@${DIGEST}"
+          tar -cf "dist/html-comments-${VERSION}-image.oci.tar" -C image .
+          mkdir offline
+          git archive --prefix="html-comments-${VERSION}/" HEAD | tar -x -C offline
+          (cd "offline/html-comments-${VERSION}" && npm ci --omit=dev --ignore-scripts --no-audit --no-fund)
+          tar -czf "dist/html-comments-${VERSION}-offline.tar.gz" -C offline "html-comments-${VERSION}"
+          if [ -d chart ]; then cp "chart/html-comments-${VERSION}.tgz" dist/; fi
+          ls -la dist
 
       # Release files for reviewers and air-gapped installs: the tagged
       # source (git archive, so it includes package-lock.json for npm ci),
