@@ -1904,9 +1904,13 @@ async function setupPdfMode(url = docUrl(), scrollTop = 0) {
   renderSidebar();
 
   try {
-    const pdfjs = await import('./vendor/pdfjs/pdf.mjs');
-    pdfjs.GlobalWorkerOptions.workerSrc = new URL('vendor/pdfjs/pdf.worker.mjs', document.baseURI).toString();
-    const pdf = await pdfjs.getDocument(new URL(url, document.baseURI).toString()).promise;
+    const pdfjs = await import('./vendor/pdfjs/pdf.min.mjs');
+    pdfjs.GlobalWorkerOptions.workerSrc = new URL('vendor/pdfjs/pdf.worker.min.mjs', document.baseURI).toString();
+    const pdf = await pdfjs.getDocument({
+      url: new URL(url, document.baseURI).toString(),
+      // Image and colour decoders (JPEG 2000, JBIG2, ICC) the worker loads on demand.
+      wasmUrl: new URL('vendor/pdfjs/wasm/', document.baseURI).toString(),
+    }).promise;
     if (generation !== pdfLoadGeneration) {
       pdf.destroy();
       return;

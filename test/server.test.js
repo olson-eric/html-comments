@@ -291,9 +291,13 @@ test('HTTP routes', async (t) => {
     assert.strictEqual(raw.status, 200);
     assert.match(raw.headers.get('content-type'), /^application\/pdf/);
 
-    const pdfjs = await fetch(`${base}/vendor/pdfjs/pdf.mjs`);
+    const pdfjs = await fetch(`${base}/vendor/pdfjs/pdf.min.mjs`);
     assert.strictEqual(pdfjs.status, 200);
     assert.match(await pdfjs.text(), /GlobalWorkerOptions/);
+    const worker = await fetch(`${base}/vendor/pdfjs/pdf.worker.min.mjs`);
+    assert.strictEqual(worker.status, 200);
+    const wasm = await fetch(`${base}/vendor/pdfjs/wasm/openjpeg.wasm`);
+    assert.strictEqual(wasm.status, 200);
   });
 
   await t.test('PDF comments preserve page-specific region anchors', async () => {

@@ -2024,9 +2024,8 @@ router.get(/^\/render\/(.+)$/, (req, res) => {
   res.type('text/html; charset=utf-8').send(f.kind === 'markdown' ? markdownDocument(f) : jsonDocument(f));
 });
 
-// PDF.js is loaded locally so PDF review works offline and under BASE_PATH.
-router.use('/vendor/pdfjs', express.static(path.join(__dirname, 'node_modules', 'pdfjs-dist', 'build'), { index: false }));
-
+// Includes PDF.js, vendored under public/vendor/pdfjs so PDF review works
+// offline and under BASE_PATH.
 router.use(express.static(path.join(__dirname, 'public'), { index: false }));
 
 // Viewer. Files are addressed by extension-free doc path (/v/docs/spec);
