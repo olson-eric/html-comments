@@ -2,7 +2,8 @@ apiVersion: v2
 name: html-comments
 description: Render HTML, markdown, JSON, PDF, and image files with inline comments, plus a JSON API for agents.
 type: application
-version: 0.2.0
+# version and appVersion both track the release tag (vX.Y.Z).
+version: 0.1.0
 appVersion: "0.1.0"
 home: https://github.com/olson-eric/html-comments
 sources:

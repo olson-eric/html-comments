@@ -4,6 +4,12 @@ image:
   repository: ghcr.io/olson-eric/html-comments
   # Defaults to the chart's appVersion when empty.
   tag: ""
+  # Pins the image by digest (repository:tag@digest), so the tag can't be
+  # moved underneath you. The chart published to
+  # oci://ghcr.io/olson-eric/charts sets it to the release image's digest; it
+  # stays valid for a mirror copied by digest. Set it to "" for an image you
+  # built yourself.
+  digest: ""
   pullPolicy: IfNotPresent
 
 imagePullSecrets: []

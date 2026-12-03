@@ -423,6 +423,16 @@ Remember there is no built-in authentication (see below) — keep deployments on
 
 Each `vX.Y.Z` tag publishes `ghcr.io/olson-eric/html-comments:X.Y.Z` (linux/amd64 and linux/arm64) from [`.github/workflows/release.yml`](.github/workflows/release.yml). There is no `:latest` tag. The chart's default `image.repository` points at this image and its tag defaults to the chart's `appVersion`. To mirror it into an internal registry (Nexus, Artifactory, Harbor, ECR, …), copy it by digest, for example with `crane copy` or `skopeo copy --all`, so the signature and attestations still match. Then set `image.repository` to the mirror.
 
+The same release publishes the Helm chart as a signed OCI artifact, `oci://ghcr.io/olson-eric/charts/html-comments`, with the chart version equal to the app version. Its `image.digest` is set to that release's image, so the chart deploys exactly the signed image:
+
+```bash
+helm install html-comments oci://ghcr.io/olson-eric/charts/html-comments --version X.Y.Z \
+  --namespace reviews --create-namespace \
+  --set content.existingClaim=my-artifacts-pvc
+```
+
+To install from an internal mirror, copy the chart with `helm pull` and `helm push` (or `crane copy` to keep its digest and signature), and override `image.repository`. Keep `image.digest`: a mirror copied by digest has the same digest. Set `image.digest=""` only for an image you built yourself.
+
 Each release on the [Releases page](https://github.com/olson-eric/html-comments/releases) also carries files for reviewers and air-gapped installs:
 
 - `html-comments-X.Y.Z-src.tar.gz`: the tagged source, including `package-lock.json`, so `npm ci` installs the exact pinned dependencies (from a registry mirror when offline).
@@ -449,6 +459,13 @@ gh attestation verify "oci://$IMAGE" --repo olson-eric/html-comments \
 
 # BuildKit's SPDX SBOM and provenance, stored with the image
 docker buildx imagetools inspect "$IMAGE" --format '{{ json .SBOM }}'
+
+# The Helm chart: same signer, plus GitHub build provenance
+CHART=ghcr.io/olson-eric/charts/html-comments@sha256:<chart digest from the release notes>
+cosign verify "$CHART" \
+  --certificate-identity-regexp '^https://github.com/olson-eric/html-comments/\.github/workflows/release\.yml@refs/tags/v' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+gh attestation verify "oci://$CHART" --repo olson-eric/html-comments
 ```
 
 For the release files, download them into one directory along with `SHA256SUMS` and `SHA256SUMS.sigstore.json`. The bundle carries its certificate and transparency-log proof, so the only other input `cosign verify-blob` needs is Sigstore's trusted root. Online, cosign fetches it. On an air-gapped machine, bring it across with the files: after any online cosign verification it is cached at `~/.sigstore/root/tuf-repo-cdn.sigstore.dev/targets/trusted_root.json`. Then add `--trusted-root trusted_root.json` to the command below.
