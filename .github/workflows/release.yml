@@ -53,8 +53,10 @@ jobs:
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ${{ env.IMAGE }}
-          # Only the immutable version tag; no :latest.
+          # Only the immutable version tag. metadata-action adds :latest to
+          # semver tags unless flavor turns it off.
           tags: type=semver,pattern={{version}}
+          flavor: latest=false
 
       # provenance and sbom attach BuildKit's SLSA provenance and SPDX SBOM
       # to the image index in the registry.
