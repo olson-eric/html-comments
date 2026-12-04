@@ -134,9 +134,10 @@
     if (!anchor || typeof anchor.startIdx !== 'number' || typeof anchor.length !== 'number') return null;
     const { startIdx, length } = anchor;
     const quote = typeof anchor.quote === 'string' ? anchor.quote : '';
-    if (quote && fullText.substr(startIdx, length) === quote) return { startIdx, length, method: 'exact' };
+    // substr counts a negative start from the end, so only trust it from 0 up.
+    if (quote && startIdx >= 0 && fullText.substr(startIdx, length) === quote) return { startIdx, length, method: 'exact' };
     if (!quote) {
-      return startIdx >= 0 && startIdx + length <= fullText.length
+      return startIdx >= 0 && length >= 0 && startIdx + length <= fullText.length
         ? { startIdx, length, method: 'position' }
         : null;
     }
