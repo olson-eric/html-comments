@@ -19,7 +19,7 @@ Supported file kinds:
 
 ## Quick start
 
-html-comments needs Node.js 22 or newer. Install the release from npm. From 0.1.1 on, every version is published by this repo's release workflow with provenance:
+html-comments needs Node.js 22 or newer. Install the release from npm. From 0.1.1 on, every version is built by this repo's release workflow with provenance and goes live only after a maintainer approves it with 2FA:
 
 ```bash
 npm install -g @olson-eric/html-comments

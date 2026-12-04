@@ -235,11 +235,14 @@ jobs:
             echo "\`oci://${CHART}:${VERSION}\` (\`${CHART_DIGEST}\`)"
           } >> "$GITHUB_STEP_SUMMARY"
 
-  # Publishes @olson-eric/html-comments to npm with trusted publishing: npm
+  # Stages @olson-eric/html-comments on npm with trusted publishing: npm
   # trusts this workflow file through GitHub OIDC, so no npm token is stored
-  # anywhere, and npm attaches Sigstore provenance automatically. Configure
-  # the trusted publisher (repository olson-eric/html-comments, workflow
-  # release.yml, environment npm) in the package settings on npmjs.com.
+  # anywhere, and the version carries Sigstore provenance. The trusted
+  # publisher (repository olson-eric/html-comments, workflow release.yml,
+  # environment npm) allows only staged publishing, so the version goes live
+  # only after a maintainer approves it with 2FA on npmjs.com (Staged
+  # Packages) or with `npm stage approve <id>`. A compromised workflow alone
+  # can't ship a version.
   npm:
     needs: image
     runs-on: ubuntu-latest
@@ -258,8 +261,8 @@ jobs:
           registry-url: https://registry.npmjs.org
           package-manager-cache: false # never use a cache in release builds
 
-      # Trusted publishing needs npm 11.5.1 or newer.
-      - run: npm install -g npm@11 --ignore-scripts
+      # Staged publishing needs npm 11.15.0 or newer.
+      - run: npm install -g npm@^11.15.0 --ignore-scripts
 
       - run: npm ci
 
@@ -276,4 +279,4 @@ jobs:
           done
           if grep -E '^(test|\.github|deploy)/' files.txt; then echo "Unexpected files in the package"; exit 1; fi
 
-      - run: npm publish --access public
+      - run: npm stage publish --access public --provenance
