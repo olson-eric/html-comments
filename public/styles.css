@@ -716,6 +716,7 @@ button.crumb-dir:hover { background: var(--row-hover); }
   font: 0.8rem ui-monospace, SFMono-Regular, Menlo, monospace;
 }
 .link-popover input:focus { border-color: var(--accent); }
+.link-popover input[aria-invalid="true"] { border-color: var(--danger); }
 @media (max-width: 900px) {
   .editor-panels { grid-template-columns: 1fr; grid-template-rows: 1fr 1fr; }
   .editor-source-panel { border-right: 0; border-bottom: 1px solid var(--border); }

@@ -31,8 +31,12 @@
   // Allow relative URLs and a small scheme allowlist; anything else (javascript:,
   // data:, vbscript:, …) is neutralized.
   function safeUrl(url) {
-    if (/^(https?:|mailto:)/i.test(url)) return url;
-    if (/^[a-z][a-z0-9+.-]*:/i.test(url)) return '#';
+    // Check the scheme the way browsers parse it: they drop leading control
+    // characters and spaces, and tabs and newlines anywhere, so
+    // "java\tscript:" is still javascript:.
+    const scheme = String(url).replace(/[\t\n\r]/g, '').replace(/^[\x00-\x20]+/, '');
+    if (/^(https?:|mailto:)/i.test(scheme)) return url;
+    if (/^[a-z][a-z0-9+.-]*:/i.test(scheme)) return '#';
     return url;
   }
 
@@ -262,8 +266,9 @@
   }
 
   if (typeof module !== 'undefined' && module.exports) {
-    module.exports = { renderMarkdown };
+    module.exports = { renderMarkdown, safeUrl };
   } else {
     global.renderMarkdown = renderMarkdown;
+    global.safeUrl = safeUrl;
   }
 })(typeof window !== 'undefined' ? window : globalThis);

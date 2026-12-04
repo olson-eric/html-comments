@@ -2,7 +2,7 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
 const path = require('path');
-const { renderMarkdown } = require('../public/markdown.js');
+const { renderMarkdown, safeUrl } = require('../public/markdown.js');
 
 const doc = (src) => renderMarkdown(src, { breaks: false });
 
@@ -44,6 +44,16 @@ test('links and images: relative and http(s) allowed, unsafe schemes blocked', (
   assert.equal(doc('![shot](img/a.png)'), '<p><img src="img/a.png" alt="shot" loading="lazy"></p>');
   assert.ok(doc('[x](javascript:alert(1))').includes('href="#"'));
   assert.ok(doc('![x](data:text/html,hi)').includes('src="#"'));
+});
+
+test('safeUrl refuses schemes browsers still read as javascript:', () => {
+  // Browsers drop tabs/newlines anywhere and leading control chars or spaces.
+  for (const url of ['java\tscript:alert(1)', 'java\nscript:alert(1)', ' javascript:alert(1)', '\x01javascript:alert(1)', 'JavaScript:alert(1)']) {
+    assert.equal(safeUrl(url), '#', JSON.stringify(url));
+  }
+  for (const url of ['https://x.io/a', 'mailto:a@b.c', 'sub/doc.md', '/abs', '#heading', '?q=1']) {
+    assert.equal(safeUrl(url), url);
+  }
 });
 
 test('bullet list: wrapped items stay one <li>', () => {
