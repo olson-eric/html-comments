@@ -23,6 +23,7 @@ RUN --mount=type=secret,id=npmrc,target=/root/.npmrc,required=false \
     npm ci --omit=dev --ignore-scripts
 
 COPY server.js LICENSE README.md ./
+COPY lib/ ./lib/
 COPY public/ ./public/
 
 # License texts of every bundled dependency, npm and vendored, for reviewers.

@@ -14,6 +14,7 @@
   "files": [
     "cli.js",
     "server.js",
+    "lib/",
     "public/",
     "README.md",
     "LICENSE"
@@ -39,8 +40,5 @@
     "url": "https://github.com/olson-eric/html-comments/issues"
   },
   "homepage": "https://github.com/olson-eric/html-comments#readme",
-  "license": "MIT",
-  "dependencies": {
-    "express": "^4.22.3"
-  }
+  "license": "MIT"
 }

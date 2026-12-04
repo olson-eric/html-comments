@@ -128,14 +128,11 @@ function registeredRoutes() {
   const out = [];
   const walk = (stack, prefix) => {
     for (const layer of stack) {
-      if (layer.route) {
-        for (const m of Object.keys(layer.route.methods)) out.push({ method: m.toUpperCase(), layer, prefix });
-      } else if (layer.name === 'router') {
-        walk(layer.handle.stack, B);
-      }
+      if (layer.method) out.push({ method: layer.method, layer, prefix });
+      else if (layer.router) walk(layer.router.stack, B);
     }
   };
-  walk(app._router.stack, '');
+  walk(app.router.stack, '');
   return out;
 }
 
@@ -165,7 +162,7 @@ test('REQUIRE_IDENTITY=1', async (t) => {
         if (!p.startsWith(prefix)) return false;
         return layer.match(p.slice(prefix.length) || '/');
       });
-      assert.ok(covered, `no identity test for ${method} ${layer.route.path}`);
+      assert.ok(covered, `no identity test for ${method} ${layer.path}`);
     }
   });
 
