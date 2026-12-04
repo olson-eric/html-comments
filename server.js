@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-const express = require('express');
+const web = require('./lib/http.js');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
@@ -39,7 +39,7 @@ Environment:
   process.exit(0);
 }
 
-const app = express();
+const app = web.createApp();
 const PORT = process.env.PORT || 4747;
 const HOST = process.env.HOST || '0.0.0.0';
 const ROOT = path.resolve(argv[0] || process.env.HTML_DIR || './html');
@@ -253,7 +253,7 @@ if (COMMENTS_DIR !== IN_CONTENT_COMMENTS_DIR) {
 // Upload PUTs carry the file verbatim, whatever its Content-Type — keep the
 // JSON body parser away from them so a .json-shaped HTML page or a
 // text/html body isn't consumed before the raw parser sees it.
-const jsonParser = express.json({ limit: '5mb' });
+const jsonParser = web.json({ limit: 5 * 1024 * 1024 });
 const isRawUpload = (req) => req.method === 'PUT' && /\/api\/upload\//.test(req.path);
 // First of all middleware, ahead of the body parsers, static files and every
 // route: only GET/HEAD of exactly the root /health (the probes) is exempt.
@@ -267,7 +267,7 @@ if (REQUIRE_IDENTITY) {
   });
 }
 app.use((req, res, next) => (isRawUpload(req) ? next() : jsonParser(req, res, next)));
-const router = express.Router();
+const router = new web.Router();
 
 const newId = () => crypto.randomBytes(6).toString('hex');
 
@@ -347,7 +347,9 @@ function resolveAsset(relPath) {
   if (path.isAbsolute(relPath)) return null;
   const norm = path.posix.normalize(relPath.replace(/\\/g, '/'));
   if (norm.startsWith('..') || norm.includes('/../')) return null;
-  if (norm.split('/').some((seg) => seg === '.html-comments')) return null;
+  // Nothing under a hidden name (.git, .env, .html-comments, ...) is served:
+  // a served root that is a git checkout must not expose .git/config.
+  if (norm.split('/').some((seg) => seg.startsWith('.'))) return null;
   const abs = path.resolve(ROOT, norm);
   if (abs !== ROOT && !abs.startsWith(ROOT + path.sep)) return null;
   if (inCommentsDir(abs)) return null;
@@ -385,7 +387,7 @@ function writeFileAtomic(file, buf) {
 
 // A filesystem error from a write becomes a JSON answer naming the path and
 // the problem, so a client can fix permissions or pick another folder instead
-// of reading Express's HTML error page. Anything else is a real bug.
+// of reading the default HTML error page. Anything else is a real bug.
 const FS_WRITE_ERRORS = {
   EACCES: 'permission denied: the server process cannot write to this folder',
   EPERM: 'operation not permitted: the server process cannot write to this folder',
@@ -1625,7 +1627,7 @@ function decodedParam(req) {
 router.put(
   /^\/api\/upload\/(.+)$/,
   requireUploads,
-  express.raw({ type: () => true, limit: UPLOAD_MAX_BYTES }),
+  web.raw({ limit: UPLOAD_MAX_BYTES }),
   (req, res) => {
     const rel = decodedParam(req);
     if (rel === null) return res.status(400).json({ error: 'bad request' });
@@ -2026,7 +2028,7 @@ router.get(/^\/render\/(.+)$/, (req, res) => {
 
 // Includes PDF.js, vendored under public/vendor/pdfjs so PDF review works
 // offline and under BASE_PATH.
-router.use(express.static(path.join(__dirname, 'public'), { index: false }));
+router.use(web.serveStatic(path.join(__dirname, 'public')));
 
 // Viewer. Files are addressed by extension-free doc path (/v/docs/spec);
 // addressing by real path redirects to the canonical extension-free URL.
@@ -2076,7 +2078,7 @@ if (BASE_PATH) {
 }
 app.use(BASE_PATH || '/', router);
 
-// Map any error to a fixed code and status. Body-parser errors carry a
+// Map any error to a fixed code and status. Body-reading errors carry a
 // string `type`; other 4xx errors, such as an undecodable URL parameter, are
 // the client's too.
 function errorCode(err) {
@@ -2089,7 +2091,7 @@ function errorCode(err) {
 
 if (LOG_COUNTS) {
   // The terminal error boundary, after every parser and route. It never calls
-  // next(err): Express's final handler would print the error and its stack.
+  // next(err): the final handler would print the error and its stack.
   app.use((err, req, res, _next) => {
     const { code, status } = errorCode(err);
     countError(code);
@@ -2097,7 +2099,7 @@ if (LOG_COUNTS) {
     res.status(status).json({ error: code });
   });
 } else {
-  // Body-parser size rejections come back as JSON like every other API error.
+  // Body size rejections come back as JSON like every other API error.
   app.use((err, req, res, next) => {
     if (err && err.type === 'entity.too.large') {
       return res.status(413).json({ error: `body too large (limit ${UPLOAD_MAX_BYTES} bytes for uploads)` });
