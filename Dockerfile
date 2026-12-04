@@ -11,22 +11,14 @@ ENV NODE_ENV=production \
 
 WORKDIR /app
 
-COPY package.json package-lock.json ./
-# Optional: build with `--secret id=npmrc,src=<path to .npmrc>` to install
-# through a private registry or proxy. The file is mounted only for this step
-# and never stored in a layer; the cache mount keeps npm's download cache out
-# of the image too. Without the secret, packages come from the public registry.
-# The repo's .npmrc isn't copied in, so --ignore-scripts repeats its
-# ignore-scripts=true: no install scripts run.
-RUN --mount=type=secret,id=npmrc,target=/root/.npmrc,required=false \
-    --mount=type=cache,target=/root/.npm \
-    npm ci --omit=dev --ignore-scripts
-
-COPY server.js LICENSE README.md ./
+# No npm dependencies: the app runs on Node.js built-ins plus the PDF.js
+# vendored in public/, so there is nothing to install and nothing fetched from
+# a registry at build time.
+COPY package.json package-lock.json server.js LICENSE README.md ./
 COPY lib/ ./lib/
 COPY public/ ./public/
 
-# License texts of every bundled dependency, npm and vendored, for reviewers.
+# License texts of the bundled third-party code (the vendored PDF.js), for reviewers.
 COPY scripts/third-party-notices.js ./scripts/
 RUN node scripts/third-party-notices.js > THIRD_PARTY_NOTICES.md && rm -r scripts
 

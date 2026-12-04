@@ -90,9 +90,9 @@ jobs:
           create-storage-record: false
 
       # SBOMs of what the image and the source tarball ship, in CycloneDX
-      # (preferred by Nexus IQ and Xray) and SPDX: the npm packages (the flags
-      # match the Dockerfile's npm ci) plus the vendored PDF.js, which isn't
-      # in the lockfile. Its version comes from public/vendor/pdfjs/README.md.
+      # (preferred by Nexus IQ and Xray) and SPDX: the production npm packages
+      # in the lockfile (none today) plus the vendored PDF.js, which isn't in
+      # the lockfile. Its version comes from public/vendor/pdfjs/README.md.
       - name: Generate the SBOMs
         run: |
           pdfjs=$(sed -n 's/.*`pdfjs-dist@\([0-9][0-9.]*\)`.*/\1/p' public/vendor/pdfjs/README.md | head -1)
@@ -165,7 +165,8 @@ jobs:
       # with its signature and attestations as an OCI layout; on the far side
       # `cosign load` pushes all of it into an internal registry and `docker
       # load` reads it on a single host. The offline tarball is the tagged
-      # source with production node_modules, runnable with node alone. If an
+      # source, runnable with node alone; npm ci installs nothing today but
+      # would add production node_modules if dependencies return. If an
       # earlier step packaged the Helm chart into chart/, it goes in too.
       # Everything lands in dist/, so SHA256SUMS covers it. See "Air-gapped
       # install" in the README.
@@ -184,14 +185,11 @@ jobs:
           ls -la dist
 
       # Release files for reviewers and air-gapped installs: the tagged
-      # source (git archive, so it includes package-lock.json for npm ci),
-      # both SBOMs, the third-party notices, and SHA256SUMS covering them. SHA256SUMS is signed with
-      # cosign (keyless), and every file gets GitHub build provenance. See
+      # source (git archive), both SBOMs, the third-party notices, and
+      # SHA256SUMS covering them. SHA256SUMS is signed with cosign (keyless), and every file gets GitHub build provenance. See
       # "Verifying a release" in the README.
       - name: Package the release files
         run: |
-          # License texts of every bundled dependency, read from node_modules.
-          npm ci --omit=dev
           node scripts/third-party-notices.js > dist/THIRD_PARTY_NOTICES.md
           git archive --format=tar.gz --prefix="html-comments-${VERSION}/" \
             -o "dist/html-comments-${VERSION}-src.tar.gz" HEAD
