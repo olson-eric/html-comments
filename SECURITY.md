@@ -4,6 +4,8 @@
 
 Security fixes go into the latest release. Before 1.0, that means the newest `0.x` minor version; upgrade to it to get fixes.
 
+For a one-page summary of what the app does on the network and the filesystem, its dependencies, and how to verify and install a release, see the [security review guide](docs/SECURITY-REVIEW.md).
+
 ## Reporting a vulnerability
 
 Please report vulnerabilities privately through GitHub's private vulnerability reporting: open the repository's **Security** tab and choose **Report a vulnerability** (<https://github.com/olson-eric/html-comments/security/advisories/new>). Don't open a public issue.

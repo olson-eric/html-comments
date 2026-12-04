@@ -552,6 +552,8 @@ The proxy **must strip inbound copies** of the identity header before setting it
 
 ## Security notes
 
+Evaluating html-comments for a locked-down environment? Start with the one-page [security review guide](docs/SECURITY-REVIEW.md).
+
 Pages render inside an `<iframe sandbox="allow-same-origin allow-scripts allow-popups allow-forms">`. Scripts in the rendered HTML can run; only host pages you trust. Markdown is rendered with HTML escaped and link/image URLs restricted to http(s)/mailto/relative. There is no authentication — put it behind your dev-server's auth (basic auth, Tailscale, etc.) if you want to share with coworkers over the public internet.
 
 Per-document sharing is an access-control layer *on top of* the deployment's auth, not a replacement for it: it's only as trustworthy as the identity header your proxy sets, and it does nothing on deployments where requests can reach the app without one.
