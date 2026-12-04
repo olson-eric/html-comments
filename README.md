@@ -448,6 +448,7 @@ Each release on the [Releases page](https://github.com/olson-eric/html-comments/
 - `html-comments-X.Y.Z.cdx.json` and `html-comments-X.Y.Z.spdx.json`: CycloneDX and SPDX SBOMs. The only third-party component is the vendored PDF.js. The CycloneDX one is the same SBOM attested on the image.
 - `THIRD_PARTY_NOTICES.md`: the license texts of the bundled third-party code (PDF.js and its wasm decoders). The image carries the same file at `/app/THIRD_PARTY_NOTICES.md`. To regenerate it from a checkout, run `node scripts/third-party-notices.js`.
 - `SHA256SUMS`, covering those files, and `SHA256SUMS.sigstore.json`, its cosign signature bundle.
+- `html-comments-X.Y.Z.intoto.jsonl`: the GitHub build provenance for those files as a Sigstore bundle, for checking without access to GitHub's attestation API (`gh attestation verify <file> --repo olson-eric/html-comments --bundle html-comments-X.Y.Z.intoto.jsonl`).
 
 #### Verifying a release
 
