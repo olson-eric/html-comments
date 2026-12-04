@@ -19,7 +19,16 @@ Supported file kinds:
 
 ## Quick start
 
-html-comments isn't published to npm; run it from a clone. It needs Node.js 22 or newer.
+html-comments needs Node.js 22 or newer. Install the release from npm. From 0.1.1 on, every version is published by this repo's release workflow with provenance:
+
+```bash
+npm install -g @olson-eric/html-comments
+html-comments serve /path/to/your/files
+```
+
+Use the scoped name `@olson-eric/html-comments`. The unscoped `html-comments` package on npm is an unrelated project, so don't run `npx html-comments`.
+
+Or run it from a clone:
 
 ```bash
 git clone https://github.com/olson-eric/html-comments
@@ -29,7 +38,7 @@ npm start -- /path/to/your/files
 
 With no directory, it serves the sample `html/` folder in this repo. Prefer Docker? See [Deployment](#deployment).
 
-There is nothing to install: the server uses only Node.js's built-in modules and has no npm dependencies. Don't run `npx html-comments` outside the clone: the unscoped `html-comments` name on npm belongs to an unrelated package. If this project is published to npm, it will be as `@olson-eric/html-comments`.
+There is nothing to install in the clone: the server uses only Node.js's built-in modules and has no npm dependencies.
 
 Then open `http://localhost:4747` and you'll see a file tree. Click a file to open it in the viewer, select text or drag a box on an image/PDF page, and leave comments.
 
@@ -467,6 +476,8 @@ cosign verify "$CHART" \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
 gh attestation verify "oci://$CHART" --repo olson-eric/html-comments
 ```
+
+For the npm package, `npm audit signatures` in a project that depends on it checks the registry signature of every installed package and the provenance attestation of each package that has one, including this one. The package page on npmjs.com links each version to the workflow run that built it.
 
 For the release files, download them into one directory along with `SHA256SUMS` and `SHA256SUMS.sigstore.json`. The bundle carries its certificate and transparency-log proof, so the only other input `cosign verify-blob` needs is Sigstore's trusted root. Online, cosign fetches it. On an air-gapped machine, bring it across with the files: after any online cosign verification it is cached at `~/.sigstore/root/tuf-repo-cdn.sigstore.dev/targets/trusted_root.json`. Then add `--trusted-root trusted_root.json` to the command below.
 

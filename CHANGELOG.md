@@ -11,6 +11,7 @@ Notable changes to html-comments. Versions follow [Semantic Versioning](https://
 - Express is replaced by a small HTTP layer on Node.js's built-in `node:http` (`lib/http.js`), so the server has no npm dependencies at all. Responses are unchanged, except that request bodies sent with `Content-Encoding: gzip` or `deflate` are refused with 415, `OPTIONS` requests get 404 instead of an automatic `Allow` list, an upload with no body gets 400 instead of 500, and responses no longer carry `X-Powered-By: Express`.
 - The image build no longer runs `npm ci`, since there is nothing to install. Building through a private npm registry with `--secret id=npmrc` is no longer needed; passing the secret is harmless.
 - `/raw/` no longer serves anything under a hidden folder, such as `.git/config` when the served directory is a git checkout. Hidden file names were already refused.
+- Releases are published to npm as `@olson-eric/html-comments` from the release workflow, using npm trusted publishing (no stored npm token) with automatic provenance. 0.1.0 was published by hand, without provenance.
 - Each GitHub release attaches the tagged source tarball, CycloneDX and SPDX SBOMs, and a `SHA256SUMS` signed with cosign, all with GitHub build provenance. The release notes give the image digest.
 - An OpenSSF Scorecard workflow runs weekly and on every push to main; its badge is in the README.
 - Release images are tagged only with their version, with no `:latest`. The 0.1.0 image also has a `:latest` tag, which won't move.

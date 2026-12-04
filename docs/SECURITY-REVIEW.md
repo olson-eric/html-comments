@@ -43,7 +43,7 @@ Every channel is built by [`.github/workflows/release.yml`](../.github/workflows
 | --- | --- | --- |
 | Container image (amd64, arm64) | `ghcr.io/olson-eric/html-comments:X.Y.Z` | `cosign verify`, `gh attestation verify` (SLSA provenance, CycloneDX SBOM) |
 | Helm chart | `oci://ghcr.io/olson-eric/charts/html-comments` | `cosign verify`, `gh attestation verify` |
-| npm (not yet published) | `@olson-eric/html-comments` (not the unrelated unscoped `html-comments`) | `npm audit signatures` (registry signature and provenance) |
+| npm | `@olson-eric/html-comments` (not the unrelated unscoped `html-comments`) | `npm audit signatures` (registry signature and provenance) |
 | Release files: source, SBOMs, notices, air-gapped bundle | [GitHub Releases](https://github.com/olson-eric/html-comments/releases) | `cosign verify-blob` on `SHA256SUMS`, then `sha256sum -c` |
 
 The exact commands are in [Verifying a release](../README.md#verifying-a-release). Pin the image by digest; the release workflow never moves a version tag.

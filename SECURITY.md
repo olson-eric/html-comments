@@ -22,4 +22,5 @@ html-comments has no built-in authentication. It is meant to run on a private ne
 - PDF.js is vendored unmodified in `public/vendor/pdfjs`; its [README](public/vendor/pdfjs/README.md) records the upstream version, file hashes, and licenses. Dependabot doesn't watch it, so its updates follow Mozilla's security advisories.
 - The container base image is pinned by digest, and GitHub Actions are pinned to full commit SHAs. Dependabot keeps all three up to date.
 - Release images are built by GitHub Actions from a version tag. Each one is signed with Sigstore cosign and carries SLSA build provenance and SBOM attestations. Each GitHub release also attaches the tagged source, CycloneDX and SPDX SBOMs, and a cosign-signed `SHA256SUMS`, all with build provenance. See [Verifying a release](README.md#verifying-a-release).
+- The npm package `@olson-eric/html-comments` is published only by the release workflow through npm trusted publishing, with provenance that `npm audit signatures` verifies.
 - [OpenSSF Scorecard](https://scorecard.dev/viewer/?uri=github.com/olson-eric/html-comments) checks the repository's supply-chain practices weekly and on every push to main.

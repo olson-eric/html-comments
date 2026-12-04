@@ -234,3 +234,46 @@ jobs:
             echo
             echo "\`oci://${CHART}:${VERSION}\` (\`${CHART_DIGEST}\`)"
           } >> "$GITHUB_STEP_SUMMARY"
+
+  # Publishes @olson-eric/html-comments to npm with trusted publishing: npm
+  # trusts this workflow file through GitHub OIDC, so no npm token is stored
+  # anywhere, and npm attaches Sigstore provenance automatically. Configure
+  # the trusted publisher (repository olson-eric/html-comments, workflow
+  # release.yml, environment npm) in the package settings on npmjs.com.
+  npm:
+    needs: image
+    runs-on: ubuntu-latest
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write # npm trusted publishing and provenance
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+          package-manager-cache: false # never use a cache in release builds
+
+      # Trusted publishing needs npm 11.5.1 or newer.
+      - run: npm install -g npm@11 --ignore-scripts
+
+      - run: npm ci
+
+      - run: npm test
+
+      # The tarball must hold the app and the vendored PDF.js, and nothing
+      # from tests or CI.
+      - name: Check the package contents
+        run: |
+          npm pack --dry-run --json --ignore-scripts | jq -r '.[0].files[].path' | sort > files.txt
+          cat files.txt
+          for f in cli.js server.js LICENSE README.md public/viewer.js public/vendor/pdfjs/pdf.min.mjs public/vendor/pdfjs/LICENSE; do
+            grep -qx "$f" files.txt || { echo "Missing from the package: $f"; exit 1; }
+          done
+          if grep -E '^(test|\.github|deploy)/' files.txt; then echo "Unexpected files in the package"; exit 1; fi
+
+      - run: npm publish --access public
