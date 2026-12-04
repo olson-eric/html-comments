@@ -182,6 +182,9 @@ linkPopover.addEventListener('click', (e) => {
   const btn = e.target.closest('button[data-link]');
   if (btn) linkAction(btn.dataset.link);
 });
+linkPopover.addEventListener('input', (e) => {
+  if (e.target.matches('input')) e.target.removeAttribute('aria-invalid');
+});
 linkPopover.addEventListener('keydown', (e) => {
   if (!e.target.matches('input')) return;
   if (e.key === 'Enter') {
@@ -1288,7 +1291,9 @@ function updateFormatBar() {
   const tag = richActive && richActive.tagName.toLowerCase();
   let types = [['', 'Block type']];
   if (tag) types = BLOCK_TYPES.some(([t]) => t === tag) ? BLOCK_TYPES : [[tag, BLOCK_LABELS[tag] || tag]];
-  formatBlock.innerHTML = types.map(([v, label]) => `<option value="${v}">${label}</option>`).join('');
+  // Built with DOM nodes: the tag name comes from the edited document, so it
+  // must never be parsed as markup.
+  formatBlock.replaceChildren(...types.map(([v, label]) => new Option(label, v)));
   formatBlock.value = tag || '';
   formatBlock.disabled = types.length < 2;
   formatBar.querySelectorAll('button').forEach((b) => { b.disabled = !richActive; });
@@ -1297,8 +1302,11 @@ function updateFormatBar() {
 
 function retypeBlock(tag) {
   const el = richActive;
-  if (!el || !tag || el.tagName.toLowerCase() === tag) return;
-  const next = el.ownerDocument.createElement(tag);
+  // Only retype to the block types the dropdown offers; take the tag name from
+  // that list, not from the select's value.
+  const type = BLOCK_TYPES.find(([t]) => t === tag);
+  if (!el || !type || el.tagName.toLowerCase() === type[0]) return;
+  const next = el.ownerDocument.createElement(type[0]);
   for (const attr of el.attributes) next.setAttribute(attr.name, attr.value);
   next.append(...el.childNodes);
   el.replaceWith(next);
@@ -1568,7 +1576,16 @@ function linkAction(act) {
   }
   const unwrap = () => a.replaceWith(...a.childNodes);
   if (act === 'apply') {
-    const href = linkPopover.querySelector('input').value.trim();
+    const input = linkPopover.querySelector('input');
+    const href = input.value.trim();
+    // Same scheme allowlist as markdown links: http(s), mailto, or relative.
+    // Refuse anything else (javascript:, data:, …) instead of saving it.
+    if (href && safeUrl(href) !== href) {
+      input.setAttribute('aria-invalid', 'true');
+      input.title = 'Use an http(s) or mailto link, or a document path';
+      input.focus();
+      return;
+    }
     if (href) a.setAttribute('href', href);
     else unwrap();
   }
