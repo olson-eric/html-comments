@@ -127,11 +127,14 @@ jobs:
 
       # Release files for reviewers and air-gapped installs: the tagged
       # source (git archive, so it includes package-lock.json for npm ci),
-      # both SBOMs, and SHA256SUMS covering them. SHA256SUMS is signed with
+      # both SBOMs, the third-party notices, and SHA256SUMS covering them. SHA256SUMS is signed with
       # cosign (keyless), and every file gets GitHub build provenance. See
       # "Verifying a release" in the README.
       - name: Package the release files
         run: |
+          # License texts of every bundled dependency, read from node_modules.
+          npm ci --omit=dev
+          node scripts/third-party-notices.js > dist/THIRD_PARTY_NOTICES.md
           git archive --format=tar.gz --prefix="html-comments-${VERSION}/" \
             -o "dist/html-comments-${VERSION}-src.tar.gz" HEAD
           (cd dist && sha256sum -- * > SHA256SUMS && cat SHA256SUMS)

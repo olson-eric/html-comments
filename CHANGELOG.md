@@ -4,6 +4,7 @@ Notable changes to html-comments. Versions follow [Semantic Versioning](https://
 
 ## Unreleased
 
+- `THIRD_PARTY_NOTICES.md`, generated from the lockfile and `public/vendor`, carries the license text of every bundled dependency, including the vendored PDF.js. It ships in the image at `/app/THIRD_PARTY_NOTICES.md` and as a release file.
 - Each GitHub release attaches the tagged source tarball, CycloneDX and SPDX SBOMs, and a `SHA256SUMS` signed with cosign, all with GitHub build provenance. The release notes give the image digest.
 - An OpenSSF Scorecard workflow runs weekly and on every push to main; its badge is in the README.
 - Release images are tagged only with their version, with no `:latest`. The 0.1.0 image also has a `:latest` tag, which won't move.
