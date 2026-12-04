@@ -52,14 +52,14 @@ jobs:
           docker stop plain
           [ "$status" = 200 ] || { docker logs plain; exit 1; }
       - name: Check the image has no native Node binaries
-        # Nothing in the lockfile ships native code; keep it that way.
+        # Nothing in the image ships native code; keep it that way. The app has
+        # no npm dependencies, so there is no node_modules to search: search /app.
         run: |
-          found=$(docker run --rm html-comments:plain find node_modules -name '*.node')
+          found=$(docker run --rm html-comments:plain find /app -name '*.node')
           [ -z "$found" ] || { echo "Native binaries in the image: $found"; exit 1; }
       - name: Check the image carries third-party notices
         run: |
           docker run --rm html-comments:plain cat THIRD_PARTY_NOTICES.md > notices.md
-          grep -q '^## express@' notices.md
           grep -q '^## pdfjs-dist@.*vendored' notices.md
       # Start the next build from an empty build cache so npm ci really runs
       # with the secret instead of reusing the layer and download cache above.
@@ -91,5 +91,5 @@ jobs:
             done | grep -a -c -F "$1" || true
           }
           # Control: the search must find a file known to be in the image.
-          [ "$(count '"name": "express"')" -gt 0 ]
+          [ "$(count '"name": "@olson-eric/html-comments"')" -gt 0 ]
           [ "$(count "$MARKER")" = 0 ] || { echo "MARKER found in the saved image"; exit 1; }
