@@ -38,6 +38,8 @@ jobs:
           chart=$(sed -n 's/^appVersion: *"\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' deploy/helm/html-comments/Chart.yaml)
           [ "$pkg" = "$version" ] || { echo "package.json version $pkg != tag $version"; exit 1; }
           [ "$chart" = "$version" ] || { echo "Chart appVersion $chart != tag $version"; exit 1; }
+          chartver=$(sed -n 's/^version: *//p' deploy/helm/html-comments/Chart.yaml)
+          [ "$chartver" = "$version" ] || { echo "Chart version $chartver != tag $version"; exit 1; }
           echo "VERSION=$version" >> "$GITHUB_ENV"
 
       - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
@@ -125,6 +127,41 @@ jobs:
           push-to-registry: true
           create-storage-record: false
 
+      # The Helm chart as an OCI artifact at oci://ghcr.io/olson-eric/charts,
+      # with image.digest set to the image just built, so installing the
+      # chart pulls exactly the signed image. Signed and attested like it.
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+
+      - name: Package and push the Helm chart
+        id: chart
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          REGISTRY_USER: ${{ github.actor }}
+          REGISTRY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          sed -i "s|^  digest: \"\"$|  digest: \"${DIGEST}\"|" deploy/helm/html-comments/values.yaml
+          grep -q "^  digest: \"${DIGEST}\"$" deploy/helm/html-comments/values.yaml
+          helm lint deploy/helm/html-comments
+          helm package deploy/helm/html-comments --destination chart
+          printf '%s' "$REGISTRY_PASSWORD" | helm registry login ghcr.io -u "$REGISTRY_USER" --password-stdin
+          helm push "chart/html-comments-${VERSION}.tgz" "oci://ghcr.io/${GITHUB_REPOSITORY_OWNER}/charts" 2>&1 | tee push.log
+          digest=$(sed -n 's/^Digest: *//p' push.log)
+          [ -n "$digest" ] || { echo "No digest in helm push output"; exit 1; }
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "CHART=ghcr.io/${GITHUB_REPOSITORY_OWNER}/charts/html-comments" >> "$GITHUB_ENV"
+
+      - name: Sign the Helm chart with cosign (keyless)
+        env:
+          CHART_DIGEST: ${{ steps.chart.outputs.digest }}
+        run: cosign sign --yes "${CHART}@${CHART_DIGEST}"
+
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.CHART }}
+          subject-digest: ${{ steps.chart.outputs.digest }}
+          push-to-registry: true
+          create-storage-record: false
+
       # Release files for reviewers and air-gapped installs: the tagged
       # source (git archive, so it includes package-lock.json for npm ci),
       # both SBOMs, the third-party notices, and SHA256SUMS covering them. SHA256SUMS is signed with
@@ -150,11 +187,14 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           DIGEST: ${{ steps.build.outputs.digest }}
+          CHART_DIGEST: ${{ steps.chart.outputs.digest }}
         run: |
           {
             echo "Container image: \`${IMAGE}:${VERSION}\`"
             echo
             echo "Digest: \`${IMAGE}@${DIGEST}\`"
+            echo
+            echo "Helm chart: \`oci://${CHART}\` version ${VERSION}, digest \`${CHART_DIGEST}\`"
             echo
             echo "The image is signed with cosign and carries SLSA provenance and SBOM attestations. SHA256SUMS covers the files below and is signed with cosign; every file has GitHub build provenance. See [Verifying a release](https://github.com/${GITHUB_REPOSITORY}/blob/${GITHUB_REF_NAME}/README.md#verifying-a-release) and the [changelog](https://github.com/${GITHUB_REPOSITORY}/blob/${GITHUB_REF_NAME}/CHANGELOG.md)."
           } > notes.md
@@ -164,6 +204,7 @@ jobs:
       - name: Summary
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
+          CHART_DIGEST: ${{ steps.chart.outputs.digest }}
         run: |
           {
             echo "### Published"
@@ -171,4 +212,6 @@ jobs:
             echo "\`${IMAGE}:${VERSION}\`"
             echo
             echo "\`${IMAGE}@${DIGEST}\`"
+            echo
+            echo "\`oci://${CHART}:${VERSION}\` (\`${CHART_DIGEST}\`)"
           } >> "$GITHUB_STEP_SUMMARY"
