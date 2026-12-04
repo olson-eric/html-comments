@@ -2,7 +2,7 @@
 
 Notable changes to html-comments. Versions follow [Semantic Versioning](https://semver.org/). Each release is a `vX.Y.Z` git tag that matches `version` in `package.json` and both `version` and `appVersion` in the Helm chart; pushing the tag builds and publishes the signed image `ghcr.io/olson-eric/html-comments:X.Y.Z` and chart `oci://ghcr.io/olson-eric/charts/html-comments:X.Y.Z`.
 
-## Unreleased
+## 0.1.1 (2026-12-04)
 
 - `THIRD_PARTY_NOTICES.md`, generated from the lockfile and `public/vendor`, carries the license texts of the bundled third-party code, which is now only the vendored PDF.js. It ships in the image at `/app/THIRD_PARTY_NOTICES.md` and as a release file.
 - The Helm chart is published as a signed OCI artifact at `oci://ghcr.io/olson-eric/charts/html-comments`, with GitHub build provenance. Its version now tracks the release tag (the source chart moves from 0.2.0, which was never published, to 0.1.0), and the release sets `image.digest` so it deploys exactly the signed image. A new `image.digest` value pins the image by digest.
