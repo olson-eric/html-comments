@@ -435,9 +435,9 @@ To install from an internal mirror, copy the chart with `helm pull` and `helm pu
 
 Each release on the [Releases page](https://github.com/olson-eric/html-comments/releases) also carries files for reviewers and air-gapped installs:
 
-- `html-comments-X.Y.Z-src.tar.gz`: the tagged source, including `package-lock.json`, so `npm ci` installs the exact pinned dependencies (from a registry mirror when offline).
-- `html-comments-X.Y.Z.cdx.json` and `html-comments-X.Y.Z.spdx.json`: CycloneDX and SPDX SBOMs of the runtime dependencies, including the vendored PDF.js. The CycloneDX one is the same SBOM attested on the image.
-- `THIRD_PARTY_NOTICES.md`: the license text of every bundled dependency, npm and vendored. The image carries the same file at `/app/THIRD_PARTY_NOTICES.md`. To regenerate it from a checkout, run `npm ci --omit=dev && node scripts/third-party-notices.js`.
+- `html-comments-X.Y.Z-src.tar.gz`: the tagged source. It has no npm dependencies, so it runs with `node` alone.
+- `html-comments-X.Y.Z.cdx.json` and `html-comments-X.Y.Z.spdx.json`: CycloneDX and SPDX SBOMs. The only third-party component is the vendored PDF.js. The CycloneDX one is the same SBOM attested on the image.
+- `THIRD_PARTY_NOTICES.md`: the license texts of the bundled third-party code (PDF.js and its wasm decoders). The image carries the same file at `/app/THIRD_PARTY_NOTICES.md`. To regenerate it from a checkout, run `node scripts/third-party-notices.js`.
 - `SHA256SUMS`, covering those files, and `SHA256SUMS.sigstore.json`, its cosign signature bundle.
 
 #### Verifying a release
@@ -488,7 +488,7 @@ gh attestation verify html-comments-X.Y.Z-src.tar.gz --repo olson-eric/html-comm
 Each release attaches everything an isolated network needs, all covered by the signed `SHA256SUMS`:
 
 - `html-comments-X.Y.Z-image.oci.tar` (about 130 MB): the image for linux/amd64 and linux/arm64 together with its cosign signature and attestations, as an OCI layout written by `cosign save`.
-- `html-comments-X.Y.Z-offline.tar.gz`: the tagged source with its production `node_modules` already installed, for running without containers.
+- `html-comments-X.Y.Z-offline.tar.gz`: the tagged source, for running without containers. There are no npm dependencies, so nothing needs installing.
 - `html-comments-X.Y.Z.tgz`: the Helm chart, on releases that publish it.
 
 On a connected machine, download those files, `SHA256SUMS`, `SHA256SUMS.sigstore.json`, and Sigstore's trusted root (`~/.sigstore/root/tuf-repo-cdn.sigstore.dev/targets/trusted_root.json`, present after any online cosign verification), and carry them across. On the isolated side:
@@ -520,16 +520,6 @@ node html-comments-X.Y.Z/cli.js serve /path/to/your/files
 ```
 
 The image digest (`sha256:<digest>`) is in the release notes and stays the same after `cosign load`, so deployments can pin it. The app makes no outbound network calls at runtime, so nothing else needs to cross the gap.
-
-### Building behind a private npm registry
-
-If npm must go through a private registry or proxy that needs credentials, pass an `.npmrc` (e.g. `registry=<url>` plus that registry's auth line) as a build secret:
-
-```bash
-docker build --secret id=npmrc,src="$HOME/.npmrc" -t html-comments .
-```
-
-The file is mounted only for the `npm ci` step and is never stored in an image layer. npm fetches the lockfile's packages from the configured registry and still checks their integrity hashes, so the installed dependencies are identical. The secret is optional: without it, packages come from the public registry as before.
 
 ### Writable deployments and agent access
 

@@ -30,9 +30,9 @@ Nothing else is written. The container runs as the non-root `node` user (UID 100
 
 ## Dependencies
 
-- The runtime npm dependencies and their versions are pinned in `package-lock.json` with sha512 integrity hashes. Each release's SBOMs (CycloneDX and SPDX) list them all, and `THIRD_PARTY_NOTICES.md` carries their license texts.
-- PDF.js is vendored unmodified in `public/vendor/pdfjs` (Apache-2.0). Its README records the upstream version and file hashes, and the SBOMs list it as `pkg:npm/pdfjs-dist@<version>`.
-- No dependency ships native code, and no install scripts run (`ignore-scripts` in `.npmrc` and the Dockerfile).
+- **No npm runtime dependencies.** The server is built on Node.js built-ins only, so installing it fetches nothing from a registry and runs no install scripts.
+- **The only third-party code is PDF.js**, vendored unmodified in `public/vendor/pdfjs` (Apache-2.0) and loaded in the viewer's browser. Its README records the upstream version and file hashes. Each release's SBOMs (CycloneDX and SPDX) list it as `pkg:npm/pdfjs-dist@<version>`, and `THIRD_PARTY_NOTICES.md` carries its license texts.
+- Nothing ships native code.
 - The base image is a digest-pinned `node:24-alpine`; GitHub Actions are pinned to commit SHAs. Dependabot updates all three, and [OpenSSF Scorecard](https://scorecard.dev/viewer/?uri=github.com/olson-eric/html-comments) checks the repository weekly.
 
 ## Getting it
@@ -48,9 +48,9 @@ Every channel is built by [`.github/workflows/release.yml`](../.github/workflows
 
 The exact commands are in [Verifying a release](../README.md#verifying-a-release). Pin the image by digest; the release workflow never moves a version tag.
 
-**Through a repository manager** (Nexus, Artifactory, Harbor): proxy or copy the image and chart by digest (`crane copy`, `skopeo copy --all`, or `cosign save`/`cosign load`) so signatures still verify, and point the chart's `image.repository` at the mirror. Building the image yourself behind an npm proxy works with `docker build --secret id=npmrc,src=<.npmrc>`; see [Building behind a private npm registry](../README.md#building-behind-a-private-npm-registry).
+**Through a repository manager** (Nexus, Artifactory, Harbor): proxy or copy the image and chart by digest (`crane copy`, `skopeo copy --all`, or `cosign save`/`cosign load`) so signatures still verify, and point the chart's `image.repository` at the mirror. Building the image yourself needs only the Node base image: the build installs no npm packages, so it needs no npm proxy.
 
-**Offline:** each release's air-gapped bundle carries the image with its signature, the chart, and the source with `node_modules` installed. Verification needs no network beyond a copy of Sigstore's trusted root. See [Air-gapped install](../README.md#air-gapped-install).
+**Offline:** each release's air-gapped bundle carries the image with its signature, the chart, and the source, which runs with `node` alone. Verification needs no network beyond a copy of Sigstore's trusted root. See [Air-gapped install](../README.md#air-gapped-install).
 
 ## Reporting a vulnerability
 
