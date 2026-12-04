@@ -198,9 +198,18 @@ jobs:
       - name: Sign SHA256SUMS with cosign (keyless)
         run: cosign sign-blob --yes --bundle dist/SHA256SUMS.sigstore.json dist/SHA256SUMS
 
-      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+      - id: files-provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-checksums: dist/SHA256SUMS
+
+      # The same provenance as a release file, so it can be checked offline
+      # (and so OpenSSF Scorecard's Signed-Releases check finds it). It's
+      # added after SHA256SUMS because it attests the files SHA256SUMS lists.
+      - name: Attach the provenance bundle
+        env:
+          BUNDLE: ${{ steps.files-provenance.outputs.bundle-path }}
+        run: cp "$BUNDLE" "dist/html-comments-${VERSION}.intoto.jsonl"
 
       - name: Create the GitHub release
         env:
@@ -261,8 +270,12 @@ jobs:
           registry-url: https://registry.npmjs.org
           package-manager-cache: false # never use a cache in release builds
 
-      # Staged publishing needs npm 11.15.0 or newer.
-      - run: npm install -g npm@^11.15.0 --ignore-scripts
+      # Staged publishing needs npm 11.15.0 or newer. Node 24 bundles a newer
+      # one, so check it instead of installing npm unpinned.
+      - name: Check the npm version
+        run: |
+          v=$(npm --version)
+          [ "$(printf '%s\n' 11.15.0 "$v" | sort -V | head -1)" = 11.15.0 ] || { echo "npm $v is older than 11.15.0"; exit 1; }
 
       - run: npm ci
 

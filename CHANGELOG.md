@@ -2,6 +2,12 @@
 
 Notable changes to html-comments. Versions follow [Semantic Versioning](https://semver.org/). Each release is a `vX.Y.Z` git tag that matches `version` in `package.json` and both `version` and `appVersion` in the Helm chart; pushing the tag builds and publishes the signed image `ghcr.io/olson-eric/html-comments:X.Y.Z` and chart `oci://ghcr.io/olson-eric/charts/html-comments:X.Y.Z`.
 
+## Unreleased
+
+- Each release also attaches its files' build provenance as `html-comments-X.Y.Z.intoto.jsonl`.
+- A CodeQL workflow scans the JavaScript code on every push to main, every pull request, and weekly.
+- The npm release job checks the bundled npm version instead of installing npm unpinned.
+
 ## 0.1.1 (2026-12-04)
 
 - `THIRD_PARTY_NOTICES.md`, generated from the lockfile and `public/vendor`, carries the license texts of the bundled third-party code, which is now only the vendored PDF.js. It ships in the image at `/app/THIRD_PARTY_NOTICES.md` and as a release file.
