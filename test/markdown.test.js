@@ -46,6 +46,19 @@ test('links and images: relative and http(s) allowed, unsafe schemes blocked', (
   assert.ok(doc('![x](data:text/html,hi)').includes('src="#"'));
 });
 
+test('a link starting inside an image URL cannot break out of the src attribute', () => {
+  // Comments render through this into the viewer page, so this was stored XSS.
+  const html = doc('![a](b[)x](/onerror=alert(1)//)');
+  assert.equal(html, '<p><img src="b[" alt="a" loading="lazy">x](/onerror=alert(1)//)</p>');
+  // Emphasis no longer lands inside a generated URL either.
+  assert.equal(doc('[t](a/_b_/c)'), '<p><a href="a/_b_/c" target="_blank" rel="noopener noreferrer">t</a></p>');
+});
+
+test('a heading containing \\r or a Unicode line separator renders instead of hanging', () => {
+  assert.equal(doc('# a\rb'), '<h1>a\rb</h1>');
+  assert.equal(doc('# a\u2028b\n\ntext'), '<h1>a\u2028b</h1><p>text</p>');
+});
+
 test('safeUrl refuses schemes browsers still read as javascript:', () => {
   // Browsers drop tabs/newlines anywhere and leading control chars or spaces.
   for (const url of ['java\tscript:alert(1)', 'java\nscript:alert(1)', ' javascript:alert(1)', '\x01javascript:alert(1)', 'JavaScript:alert(1)']) {

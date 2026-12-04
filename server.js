@@ -321,7 +321,7 @@ function docPathFor(rel) {
 // priority order.
 function resolveFile(relPath) {
   if (typeof relPath !== 'string' || !relPath) return null;
-  if (path.isAbsolute(relPath)) return null;
+  if (path.isAbsolute(relPath) || relPath.includes('\0')) return null;
   const norm = path.posix.normalize(relPath.replace(/\\/g, '/'));
   if (norm.startsWith('..') || norm.includes('/../')) return null;
   const tryRel = (rel) => {
@@ -344,7 +344,7 @@ function resolveFile(relPath) {
 
 function resolveAsset(relPath) {
   if (typeof relPath !== 'string' || !relPath) return null;
-  if (path.isAbsolute(relPath)) return null;
+  if (path.isAbsolute(relPath) || relPath.includes('\0')) return null;
   const norm = path.posix.normalize(relPath.replace(/\\/g, '/'));
   if (norm.startsWith('..') || norm.includes('/../')) return null;
   // Nothing under a hidden name (.git, .env, .html-comments, ...) is served:
@@ -357,19 +357,28 @@ function resolveAsset(relPath) {
   return { abs, rel: norm };
 }
 
+// True when a folder on the way to abs already exists as a file, so writing
+// there would fail with ENOTDIR.
+function parentIsFile(abs) {
+  for (let dir = path.dirname(abs); dir !== ROOT && dir.startsWith(ROOT + path.sep); dir = path.dirname(dir)) {
+    if (fs.existsSync(dir)) return !fs.statSync(dir).isDirectory();
+  }
+  return false;
+}
+
 // Upload targets must stay strictly inside the root and be a supported file
 // kind. Hidden segments (including .html-comments) are rejected outright —
 // the tree never shows them, so an upload there would just vanish.
 function resolveUploadTarget(relPath) {
   if (typeof relPath !== 'string' || !relPath) return null;
-  if (path.isAbsolute(relPath)) return null;
+  if (path.isAbsolute(relPath) || relPath.includes('\0')) return null;
   const norm = path.posix.normalize(relPath.replace(/\\/g, '/'));
   if (norm.startsWith('..') || norm.includes('/../')) return null;
   if (norm.split('/').some((seg) => !seg || seg.startsWith('.') || seg === 'node_modules')) return null;
   if (!fileKind(norm)) return null;
   const abs = path.resolve(ROOT, norm);
   if (abs === ROOT || !abs.startsWith(ROOT + path.sep)) return null;
-  if (inCommentsDir(abs)) return null;
+  if (inCommentsDir(abs) || parentIsFile(abs)) return null;
   if (fs.existsSync(abs) && !fs.statSync(abs).isFile()) return null;
   return { abs, rel: norm };
 }
@@ -1850,13 +1859,13 @@ router.delete(/^\/api\/upload\/(.+)$/, requireUploads, (req, res) => {
 // requirement.
 function resolveDirTarget(relPath) {
   if (typeof relPath !== 'string' || !relPath) return null;
-  if (path.isAbsolute(relPath)) return null;
+  if (path.isAbsolute(relPath) || relPath.includes('\0')) return null;
   const norm = path.posix.normalize(relPath.replace(/\\/g, '/'));
   if (norm.startsWith('..') || norm.includes('/../') || norm === '.') return null;
   if (norm.split('/').some((seg) => !seg || seg.startsWith('.') || seg === 'node_modules')) return null;
   const abs = path.resolve(ROOT, norm);
   if (abs === ROOT || !abs.startsWith(ROOT + path.sep)) return null;
-  if (inCommentsDir(abs)) return null;
+  if (inCommentsDir(abs) || parentIsFile(abs)) return null;
   return { abs, rel: norm };
 }
 
