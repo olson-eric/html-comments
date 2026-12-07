@@ -46,7 +46,9 @@
 
   function renderMarkdown(src, opts) {
     if (src == null) return '';
-    let text = String(src);
+    // NUL marks the renderer's own placeholders below; a browser shows it as
+    // U+FFFD anyway, so a document cannot forge one.
+    let text = String(src).replace(/\x00/g, '\uFFFD');
     if (!text.trim()) return '';
     const breaks = !(opts && opts.breaks === false);
     const slugger = opts && opts.headingIds && DocAnchors ? DocAnchors.createSlugger() : null;
@@ -82,11 +84,16 @@
     // then apply the newline policy.
     function renderInline(raw) {
       let s = escapeHtml(raw);
+      // Generated tags wait in placeholders until the end, so later rules
+      // never match inside them: a link starting in an image's URL used to
+      // close its src="" early and inject attributes such as onerror.
+      const tags = [];
+      const tag = (html) => `\x00T${tags.push(html) - 1}\x00`;
       s = s.replace(/!\[([^\]]*)\]\(([^)\s]+)\)/g, (_, alt, url) => {
-        return `<img src="${safeUrl(url)}" alt="${alt}" loading="lazy">`;
+        return tag(`<img src="${safeUrl(url)}" alt="${alt}" loading="lazy">`);
       });
       s = s.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_, txt, url) => {
-        return `<a href="${safeUrl(url)}" target="_blank" rel="noopener noreferrer">${txt}</a>`;
+        return `${tag(`<a href="${safeUrl(url)}" target="_blank" rel="noopener noreferrer">`)}${txt}${tag('</a>')}`;
       });
       s = s.replace(/\*\*([^*]+?)\*\*/g, '<strong>$1</strong>');
       s = s.replace(/__([^_]+?)__/g, '<strong>$1</strong>');
@@ -94,6 +101,7 @@
       s = s.replace(/(^|[^_\w])_([^_\n]+?)_(?!\w)/g, '$1<em>$2</em>');
       s = s.replace(/~~([^~\n]+?)~~/g, '<del>$1</del>');
       s = s.replace(/\x00IC(\d+)\x00/g, (_m, idx) => `<code>${escapeHtml(inlineCodes[+idx])}</code>`);
+      s = s.replace(/\x00T(\d+)\x00/g, (_m, idx) => tags[+idx]);
       return s;
     }
 
@@ -196,7 +204,9 @@
           continue;
         }
 
-        if ((m = line.match(/^(#{1,6})\s+(.*)$/))) {
+        // dotAll: isBlockStart treats \r, U+2028 and U+2029 in a heading as part
+        // of the line, so this must too, or the line is never consumed.
+        if ((m = line.match(/^(#{1,6})\s+(.*)$/s))) {
           const inner = renderInline(m[2]);
           const id = slugger && slugger.slug(plainText(inner));
           const idAttr = id ? ` id="${escapeHtml(id)}"` : '';
