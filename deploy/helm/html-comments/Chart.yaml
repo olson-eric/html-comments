@@ -3,8 +3,8 @@ name: html-comments
 description: Render HTML, markdown, JSON, PDF, and image files with inline comments, plus a JSON API for agents.
 type: application
 # version and appVersion both track the release tag (vX.Y.Z).
-version: 0.1.1
-appVersion: "0.1.1"
+version: 0.1.2
+appVersion: "0.1.2"
 home: https://github.com/olson-eric/html-comments
 sources:
   - https://github.com/olson-eric/html-comments
