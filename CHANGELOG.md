@@ -2,8 +2,17 @@
 
 Notable changes to html-comments. Versions follow [Semantic Versioning](https://semver.org/). Each release is a `vX.Y.Z` git tag that matches `version` in `package.json` and both `version` and `appVersion` in the Helm chart; pushing the tag builds and publishes the signed image `ghcr.io/olson-eric/html-comments:X.Y.Z` and chart `oci://ghcr.io/olson-eric/charts/html-comments:X.Y.Z`.
 
-## Unreleased
+## 0.1.2 (2026-12-07)
 
+This release fixes a security vulnerability. Upgrade from 0.1.0 or 0.1.1.
+
+- **Security:** fixed a stored cross-site scripting bug in markdown rendering. A comment or reply containing an image whose URL holds a link, such as `![a](b[)x](/onerror=…)`, injected an event-handler attribute into the viewer page, so anyone who could comment could run script in other reviewers' browsers. Markdown documents rendered in the viewer were affected the same way. Generated tags are now inserted only after all inline rules run.
+- **Security:** a markdown heading containing a carriage return, U+2028 or U+2029 made the renderer loop forever, so one uploaded `.md` file could hang the server.
+- `safeUrl` now reads a link's scheme the way browsers do, ignoring tabs, newlines and leading control characters, so `java<TAB>script:` links are neutralized.
+- The rich editor's link popover refuses URLs outside http(s), mailto and relative paths instead of saving `javascript:` or `data:` links, and the block-type menu is built from DOM nodes.
+- Upload and move paths that contain a NUL byte, or pass through a file as if it were a folder, get 400 instead of 500.
+- Comment anchors with a negative position or length no longer resolve to a range outside the document.
+- Random-input tests (`test/random-input.test.js`) cover the markdown renderer, path checks and comment anchoring; rerun a failing seed with `RANDOM_SEED=<n> npm test`.
 - Each release also attaches its files' build provenance as `html-comments-X.Y.Z.intoto.jsonl`.
 - A CodeQL workflow scans the JavaScript code on every push to main, every pull request, and weekly.
 - The npm release job checks the bundled npm version instead of installing npm unpinned.
