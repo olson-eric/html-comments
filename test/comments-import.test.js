@@ -51,6 +51,32 @@ test('empty COMMENTS_DIR imports the in-content store on startup', async (t) => 
   assert.strictEqual(fs.existsSync(path.join(NEW_STORE, `${hash}.json`)), true);
 });
 
+test('the leftover in-content store and other dot-folders are never served', async (t) => {
+  // What a leftover store holds besides comments: permissions and old versions.
+  fs.writeFileSync(path.join(ROOT, '.html-comments', 'permissions.json'), '{"files":{},"note":"LEFTOVER-SECRET"}');
+  fs.mkdirSync(path.join(ROOT, '.html-comments', 'versions', 'abc'), { recursive: true });
+  fs.writeFileSync(path.join(ROOT, '.html-comments', 'versions', 'abc', '1.md'), '# LEFTOVER-SECRET\n');
+  fs.mkdirSync(path.join(ROOT, 'docs', '.drafts'), { recursive: true });
+  fs.writeFileSync(path.join(ROOT, 'docs', '.drafts', 'plan.md'), '# LEFTOVER-SECRET\n');
+  t.after(() => fs.rmSync(path.join(ROOT, 'docs'), { recursive: true, force: true }));
+
+  const server = app.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const base = `http://127.0.0.1:${server.address().port}`;
+  t.after(() => server.close());
+
+  const hash = crypto.createHash('sha1').update('doc.md').digest('hex');
+  for (const p of ['.html-comments/permissions.json', '.html-comments/permissions', `.html-comments/${hash}`,
+    '.html-comments/versions/abc/1.md', 'docs/.drafts/plan', 'docs/.drafts/plan.md', 'docs/./.drafts/plan.md']) {
+    for (const url of [`/api/file?path=${p}`, `/api/file/html?path=${p}`, `/api/file/comments?path=${p}`, `/v?path=${p}`]) {
+      const res = await fetch(`${base}${url}`, { redirect: 'manual' });
+      assert.strictEqual(res.status, 404, url);
+      assert.ok(!(await res.text()).includes('LEFTOVER-SECRET'), url);
+    }
+  }
+  assert.strictEqual((await fetch(`${base}/api/file?path=doc`)).status, 200);
+});
+
 test('a non-empty COMMENTS_DIR is never overwritten by the in-content store', async (t) => {
   const root2 = fs.mkdtempSync(path.join(os.tmpdir(), 'hc-import-root2-'));
   const store2 = fs.mkdtempSync(path.join(os.tmpdir(), 'hc-import-store2-'));

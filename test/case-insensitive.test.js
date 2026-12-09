@@ -99,6 +99,19 @@ test('letter case does not get past permissions on a case-insensitive disk', asy
     assert.strictEqual((await req('GET', '/api/file/html?path=TEAM/comments/permissions.json')).status, 404);
   });
 
+  await t.test('a hidden folder stays hidden under another spelling', async () => {
+    // A store left at the default location after moving to COMMENTS_DIR.
+    fs.mkdirSync(path.join(ROOT, '.html-comments'));
+    fs.writeFileSync(path.join(ROOT, '.html-comments', 'permissions.json'), '{"note":"LEFTOVER-SECRET"}');
+    for (const p of ['.HTML-Comments/permissions.json', '.Html-Comments/PERMISSIONS', '.html-comments/Permissions.JSON']) {
+      for (const url of [`/api/file?path=${p}`, `/api/file/html?path=${p}`, `/raw/${p}`, `/v?path=${p}`]) {
+        const res = await req('GET', url);
+        assert.strictEqual(res.status, 404, url);
+        assert.ok(!(await res.text()).includes('LEFTOVER-SECRET'), url);
+      }
+    }
+  });
+
   await t.test('a new file under an existing folder takes the folder\'s stored spelling', async () => {
     const res = await req('PUT', '/api/upload/DOCS/notes.md', null, '# Notes\n');
     assert.strictEqual(res.status, 200);
