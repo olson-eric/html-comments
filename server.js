@@ -1941,6 +1941,10 @@ function resolveDirTarget(relPath) {
   const abs = path.resolve(ROOT, norm);
   if (abs === ROOT || !abs.startsWith(ROOT + path.sep)) return null;
   if (inCommentsDir(abs) || parentIsFile(abs)) return null;
+  // A folder that holds the comment store (a custom COMMENTS_DIR inside the
+  // root) must never be moved or replaced: that would take every comment,
+  // permission, and site record with it.
+  if (COMMENTS_DIR.startsWith(abs + path.sep)) return null;
   return { abs, rel: norm };
 }
 
