@@ -28,6 +28,8 @@ Environment:
                         serves with no-store headers, e.g. index.html (default: none)
   TRUST_IDENTITY_HEADER Header carrying a verified identity from your auth proxy,
                         e.g. X-Forwarded-Email (default: unset, never trusted)
+  HOME_SLUG_SEPARATOR   _ or -: joins the words of a signed-in user's suggested
+                        home folder, eric.olson@corp.com → eric_olson or eric-olson (default: _)
   REQUIRE_IDENTITY      Set to 1 to reject (401) every request without one valid
                         email in TRUST_IDENTITY_HEADER, except GET /health (default: 0)
   COMMENT_TEXT_EDITS    Set to off to reject comment PATCH bodies that are not exactly
@@ -185,14 +187,23 @@ function identityFor(req) {
   return s || null;
 }
 
+// HOME_SLUG_SEPARATOR: what joins the words of a suggested home folder name.
+// "_" (the default) keeps hyphens and collapses runs of anything else outside
+// [a-z0-9] to "_"; "-" collapses every run outside [a-z0-9], hyphens
+// included, to "-".
+const HOME_SLUG_SEPARATOR = envChoice('HOME_SLUG_SEPARATOR', { '': '_', _: '_', '-': '-' }, 'invalid_home_slug_separator');
+const HOME_SLUG_RUNS = HOME_SLUG_SEPARATOR === '-' ? /[^a-z0-9]+/g : /[^a-z0-9-]+/g;
+const HOME_SLUG_EDGES = HOME_SLUG_SEPARATOR === '-' ? /^-+|-+$/g : /^_+|_+$/g;
+
 // A user's suggested home folder, derived from their identity: the email
 // local part (or the whole value if it isn't email-shaped), lowercased, with
-// runs of anything outside [a-z0-9-] collapsed to "_". eric.olson@corp.com
-// → eric_olson. Nothing is created until they upload into it.
+// runs collapsed to HOME_SLUG_SEPARATOR and separators trimmed from the ends.
+// eric.olson@corp.com → eric_olson (or eric-olson). Nothing is created until
+// they upload into it.
 function homeSlugFor(identity) {
   if (!identity) return null;
   const local = identity.includes('@') ? identity.slice(0, identity.indexOf('@')) : identity;
-  const slug = local.toLowerCase().replace(/[^a-z0-9-]+/g, '_').replace(/^_+|_+$/g, '');
+  const slug = local.toLowerCase().replace(HOME_SLUG_RUNS, HOME_SLUG_SEPARATOR).replace(HOME_SLUG_EDGES, '');
   return slug || null;
 }
 

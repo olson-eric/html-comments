@@ -25,7 +25,7 @@ function track(child) {
   child.on('exit', () => children.delete(child));
   return child;
 }
-const FLAGS = ['LOG_MODE', 'REQUIRE_IDENTITY', 'COMMENT_TEXT_EDITS', 'TRUST_IDENTITY_HEADER', 'BASE_PATH', 'UPLOADS_ENABLED', 'COMMENTS_DIR'];
+const FLAGS = ['LOG_MODE', 'REQUIRE_IDENTITY', 'COMMENT_TEXT_EDITS', 'TRUST_IDENTITY_HEADER', 'BASE_PATH', 'UPLOADS_ENABLED', 'COMMENTS_DIR', 'HOME_SLUG_SEPARATOR'];
 
 // Loads server.js, optionally with a test-only fault injected into fs, and
 // listens on an ephemeral port. The port and control messages go over IPC so
@@ -314,6 +314,7 @@ test('startup fails closed on a missing identity header or an unrecognized flag 
     [{ COMMENT_TEXT_EDITS: 'disabled' }, 'invalid_comment_text_edits'],
     [{ LOG_MODE: 'count' }, 'invalid_log_mode'],
     [{ DEFAULT_MUTATIONS: 'owners' }, 'invalid_default_mutations'],
+    [{ HOME_SLUG_SEPARATOR: '.' }, 'invalid_home_slug_separator'],
   ];
   for (const [flags, code] of cases) {
     const s = runServer(flags);

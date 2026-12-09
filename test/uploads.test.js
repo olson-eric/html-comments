@@ -276,6 +276,10 @@ test('upload API', async (t) => {
     assert.strictEqual(anon.identity, null);
     const known = await (await fetch(`${base}/api/root`, { headers: { 'X-Test-User': 'Eric.Olson@corp.com' } })).json();
     assert.deepStrictEqual(known.identity, { user: 'Eric.Olson@corp.com', home: 'eric_olson' });
+    // The default "_" keeps hyphens as typed and trims only "_" from the ends.
+    const home = async (user) => (await (await fetch(`${base}/api/root`, { headers: { 'X-Test-User': user } })).json()).identity.home;
+    assert.strictEqual(await home('Mary-Jane.O+Neil@corp.com'), 'mary-jane_o_neil');
+    assert.strictEqual(await home('-lead.@corp.com'), '-lead');
   });
 
   await t.test('traversal, hidden segments, and unsupported extensions are rejected', async () => {
@@ -546,6 +550,29 @@ test('uploads work under BASE_PATH', async (t) => {
   assert.strictEqual(res.status, 200);
   assert.strictEqual((await res.json()).path, 'prefixed');
   assert.strictEqual(fs.existsSync(path.join(ROOT, 'prefixed.html')), true);
+});
+
+test('HOME_SLUG_SEPARATOR=- joins home folder words with hyphens', async (t) => {
+  const port = 40000 + Math.floor(Math.random() * 10000);
+  const child = spawn(process.execPath, [path.join(__dirname, '..', 'server.js'), ROOT], {
+    env: { ...process.env, HOME_SLUG_SEPARATOR: '-', PORT: String(port), HOST: '127.0.0.1' },
+    stdio: 'ignore',
+  });
+  t.after(() => child.kill());
+  const home = async (user) => (await (await fetch(`http://127.0.0.1:${port}/api/root`, { headers: { 'X-Test-User': user } })).json()).identity.home;
+
+  let first;
+  for (let i = 0; i < 50 && first === undefined; i++) {
+    try {
+      first = await home('Eric.Olson@corp.com');
+    } catch {
+      await new Promise((r) => setTimeout(r, 100));
+    }
+  }
+  assert.strictEqual(first, 'eric-olson');
+  assert.strictEqual(await home('Mary-Jane.O+Neil@corp.com'), 'mary-jane-o-neil');
+  assert.strictEqual(await home('a.-_b@corp.com'), 'a-b');
+  assert.strictEqual(await home('-lead_@corp.com'), 'lead');
 });
 
 after(() => {
