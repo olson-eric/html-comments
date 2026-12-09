@@ -405,6 +405,10 @@ function resolveFile(relPath) {
     if (!fs.existsSync(path.resolve(ROOT, candidate))) return null;
     const rel = onDiskRel(candidate);
     if (rel === null) return null;
+    // Same rule as /raw/: nothing under a hidden name is served, checked on
+    // the stored spelling so another letter case can't slip past it. This
+    // covers a leftover <root>/.html-comments after a move to COMMENTS_DIR.
+    if (rel.split('/').some((seg) => seg.startsWith('.'))) return null;
     const abs = path.resolve(ROOT, rel);
     if (abs !== ROOT && !abs.startsWith(ROOT + path.sep)) return null;
     if (inCommentsDir(abs)) return null;
