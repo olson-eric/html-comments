@@ -338,7 +338,7 @@ function renderNode(node, depth) {
     header.href = folderHref(node.path);
     header.innerHTML = `
       <button type="button" class="tree-twisty" aria-label="Expand ${escapeHtml(node.name)}">▸</button>
-      <span class="tree-icon">📁</span>
+      <span class="tree-icon"${node.site ? ' title="Site: published as one unit with its CSS and JS; only its pages are listed"' : ''}>${node.site ? '🌐' : '📁'}</span>
       <span class="tree-name">${escapeHtml(node.name)}</span>
       ${rowTime(node)}
     `;

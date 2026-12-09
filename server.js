@@ -279,7 +279,7 @@ if (COMMENTS_DIR !== IN_CONTENT_COMMENTS_DIR) {
 // JSON body parser away from them so a .json-shaped HTML page or a
 // text/html body isn't consumed before the raw parser sees it.
 const jsonParser = web.json({ limit: 5 * 1024 * 1024 });
-const isRawUpload = (req) => req.method === 'PUT' && /\/api\/upload\//.test(req.path);
+const isRawUpload = (req) => req.method === 'PUT' && /\/api\/(upload|blobs)\//.test(req.path);
 // First of all middleware, ahead of the body parsers, static files and every
 // route: only GET/HEAD of exactly the root /health (the probes) is exempt.
 if (REQUIRE_IDENTITY) {
@@ -452,8 +452,10 @@ function buildTree(absDir, relDir = '', archived = readArchived(), perms = readP
     if (inCommentsDir(childAbs)) continue;
     if (e.isDirectory()) {
       const sub = buildTree(childAbs, childRel, archived, perms, identity);
+      if (loadSites()[childRel]) sub.site = true;
       if (sub.children.length) children.push(sub);
     } else if (e.isFile() && fileKind(e.name)) {
+      if (siteOf(childRel) && !isSitePage(childRel)) continue;
       if (!canReadRel(childRel, identity, perms)) continue;
       const data = readComments(childRel);
       const comments = activeComments(data);
@@ -478,7 +480,7 @@ function buildTree(absDir, relDir = '', archived = readArchived(), perms = readP
         activityAt: [modifiedAt, lastCommentAt].filter(Boolean).sort().pop() || null,
       };
       if (archived.has(childRel)) node.archived = true;
-      const p = perms[childRel];
+      const p = perms[permKey(childRel, perms)];
       if (p && p.visibility !== 'everyone') node.visibility = p.visibility;
       children.push(node);
     }
@@ -607,6 +609,13 @@ function renderedTextForFile(f) {
   return null;
 }
 
+// An HTML page with scripts can write text the server never sees, so the
+// server can't tell that a quote is gone; only the viewer, which runs the
+// page, can (see /api/file/anchor-status).
+function isScripted(f) {
+  return f.kind === 'html' && /<script\b/i.test(fs.readFileSync(f.abs, 'utf8'));
+}
+
 function reanchorComments(f) {
   // A replaced video may be a new cut, so a timestamped comment's moment may
   // now show something else. Flag those; whole-video comments still apply.
@@ -624,6 +633,7 @@ function reanchorComments(f) {
   }
   const fullText = renderedTextForFile(f);
   if (fullText === null) return { rewritten: 0, orphaned: 0, fuzzy: 0 };
+  const scripted = isScripted(f);
   const data = readComments(f.rel);
   let changed = false;
   let rewritten = 0;
@@ -636,6 +646,7 @@ function reanchorComments(f) {
     const anchor = comment.anchor;
     if (!anchor || anchor.type === 'region' || typeof anchor.startIdx !== 'number') continue;
     const match = resolveAnchor(fullText, anchor);
+    if (!match && scripted) continue;
     if (!match) {
       orphaned++;
       if (!anchor.stale) {
@@ -704,8 +715,68 @@ function writePerms(files) {
 
 const normIdentity = (s) => String(s || '').trim().toLowerCase();
 
+// Sites: folders published as one unit (see the Sites routes). Keyed by
+// folder path: { revision, files: { "<path in site>": { sha256, size } },
+// publishedAt, author, source, versions }. Read on every permission check,
+// so it is cached until the file changes.
+const SITES_FILE = path.join(COMMENTS_DIR, 'sites.json');
+let sitesCache = { mtimeMs: -1, sites: {} };
+
+function loadSites() {
+  let mtimeMs = 0;
+  try {
+    mtimeMs = fs.statSync(SITES_FILE).mtimeMs;
+  } catch {}
+  if (mtimeMs !== sitesCache.mtimeMs) {
+    let sites = {};
+    try {
+      sites = JSON.parse(fs.readFileSync(SITES_FILE, 'utf8')).sites || {};
+    } catch {}
+    sitesCache = { mtimeMs, sites };
+  }
+  return sitesCache.sites;
+}
+
+// A copy the caller may change and pass to writeSites.
+function readSites() {
+  return structuredClone(loadSites());
+}
+
+function writeSites(sites) {
+  writeJsonAtomic(SITES_FILE, { sites });
+  sitesCache = { mtimeMs: -1, sites: {} };
+}
+
+// The site folder a relative path lies in, or null.
+function siteOf(rel, sites = loadSites()) {
+  return Object.keys(sites).find((s) => rel === s || rel.startsWith(s + '/')) || null;
+}
+
+// In a site only HTML files are pages (in the tree, with comments); the rest
+// are assets the pages load.
+const isSitePage = (rel) => /\.html?$/i.test(rel);
+
+// A site has one permissions entry, keyed by its folder with a trailing
+// slash, which every page and asset in it shares. Everything else is keyed by
+// its own filename.
+//
+// A folder entry outlives its site, like a file's entry outlives the file:
+// after a site is deleted or moved away, its kept entry still covers every
+// path under the folder, so nobody else can re-upload there and read the
+// kept comments. The nearest covering folder entry wins.
+function permKey(rel, perms = readPerms()) {
+  const site = siteOf(rel);
+  if (site) return `${site}/`;
+  const parts = rel.replace(/\/+$/, '').split('/');
+  for (let i = parts.length; i > 0; i--) {
+    const key = `${parts.slice(0, i).join('/')}/`;
+    if (perms[key]) return key;
+  }
+  return rel;
+}
+
 function canReadRel(rel, identity, perms = readPerms()) {
-  const p = perms[rel];
+  const p = perms[permKey(rel, perms)];
   if (!p || p.visibility === 'everyone') return true;
   if (!identity) return false;
   const who = normIdentity(identity);
@@ -723,9 +794,19 @@ function canRead(req, rel) {
 const ownerOnly = (p) => !!p && p.mutations === 'owner';
 
 function canMutateRel(rel, identity, perms = readPerms()) {
-  const p = perms[rel];
+  return entryMutable(perms[permKey(rel, perms)], identity);
+}
+
+function entryMutable(p, identity) {
   if (!p || (p.visibility === 'everyone' && !ownerOnly(p))) return true;
   return !!identity && normIdentity(p.owner) === normIdentity(identity);
+}
+
+// Whether writing a folder at rel (a site publish or a folder move's
+// destination) would take over an entry someone else owns: a file or site
+// there now, or one deleted with its comments and permissions kept.
+function folderClaimed(rel, identity, perms = readPerms()) {
+  return Object.keys(perms).some((key) => (key === `${rel}/` || key.startsWith(`${rel}/`)) && !entryMutable(perms[key], identity));
 }
 
 // In owner-only mode, a comment's text, deletion, and restoration belong to its
@@ -733,7 +814,7 @@ function canMutateRel(rel, identity, perms = readPerms()) {
 // verified identity: authorFrom stamps that identity on every identified
 // comment, and a request without one can never match.
 function requireCommentAuthor(req, res, rel, comment) {
-  if (!ownerOnly(readPerms()[rel])) return true;
+  if (!ownerOnly(readPerms()[permKey(rel)])) return true;
   const identity = identityFor(req);
   if (identity && normIdentity(comment.author) === normIdentity(identity)) return true;
   res.status(403).json({ error: 'only the comment author can change this comment' });
@@ -745,6 +826,15 @@ function requireReadable(req, res, rel) {
   if (canRead(req, rel)) return true;
   res.status(404).json({ error: 'not found' });
   return false;
+}
+
+// Pages and assets of a site change only by republishing the whole site, so
+// the next publish can't silently undo a one-file change.
+function refuseSiteFile(res, rel) {
+  const site = siteOf(rel);
+  if (!site) return false;
+  res.status(409).json({ error: `${rel} is part of the site ${site}; republish the site instead`, code: 'SITE_FILE', site });
+  return true;
 }
 
 function requireMutable(req, res, rel) {
@@ -1361,7 +1451,7 @@ router.get('/api/file', (req, res) => {
   if (!requireReadable(req, res, f.rel)) return;
   const stat = fs.statSync(f.abs);
   const data = readComments(f.rel);
-  const p = readPerms()[f.rel];
+  const p = readPerms()[permKey(f.rel)];
   res.json({
     path: f.doc,
     file: f.rel,
@@ -1373,7 +1463,10 @@ router.get('/api/file', (req, res) => {
     archived: readArchived().has(f.rel) || undefined,
     visibility: p ? p.visibility : 'everyone',
     mutations: ownerOnly(p) ? 'owner' : 'everyone',
-    editable: UPLOADS_ENABLED && ['html', 'markdown'].includes(f.kind) && canMutateRel(f.rel, identityFor(req)),
+    // Site pages are build output: edit the source and republish instead.
+    editable: UPLOADS_ENABLED && ['html', 'markdown'].includes(f.kind) && !siteOf(f.rel) && canMutateRel(f.rel, identityFor(req)),
+    site: siteOf(f.rel) || undefined,
+    scripted: isScripted(f) || undefined,
     comments: activeComments(data),
   });
 });
@@ -1625,6 +1718,46 @@ router.delete('/api/file/comments/:cid', (req, res) => {
   res.json({ ok: true, comment: removed });
 });
 
+// The viewer reports which text anchors it found in the running page and
+// which it didn't. Only for pages with scripts, where republishing can't
+// decide (see reanchorComments), and only for the version the viewer loaded.
+router.post('/api/file/anchor-status', requireUploads, (req, res) => {
+  const f = resolveFile(req.query.path);
+  if (!f) return res.status(404).json({ error: 'not found' });
+  // Marking threads stale changes what every reader and agent sees, so it
+  // takes the same right as changing the page, including owner-only mode.
+  if (!requireMutable(req, res, f.rel)) return;
+  const { modifiedAt, stale = [], live = [] } = req.body || {};
+  const ids = (v) => Array.isArray(v) && v.every((id) => typeof id === 'string');
+  if (typeof modifiedAt !== 'string' || !ids(stale) || !ids(live)) {
+    return res.status(400).json({ error: 'modifiedAt (string), stale and live (arrays of comment ids) required' });
+  }
+  if (!isScripted(f)) return res.status(400).json({ error: 'anchor status is reported only for HTML pages with scripts' });
+  if (modifiedAt !== fs.statSync(f.abs).mtime.toISOString()) {
+    return res.status(409).json({ error: 'document changed since the viewer loaded it' });
+  }
+  const data = readComments(f.rel);
+  const now = new Date().toISOString();
+  let orphaned = 0;
+  let restored = 0;
+  for (const c of data.comments) {
+    const anchor = c.anchor;
+    if (c.deletedAt || !anchor || anchor.type === 'region' || typeof anchor.startIdx !== 'number') continue;
+    if (stale.includes(c.id) && !anchor.stale) {
+      anchor.stale = true;
+      anchor.staleSince = now;
+      orphaned++;
+    } else if (live.includes(c.id) && anchor.stale) {
+      delete anchor.stale;
+      delete anchor.staleSince;
+      restored++;
+    }
+  }
+  if (orphaned || restored) writeComments(f.rel, data);
+  if (orphaned) recordEvent('anchors_orphaned', f, { count: orphaned });
+  res.json({ orphaned, restored });
+});
+
 // ----- Sharing -----
 // Available regardless of UPLOADS_ENABLED (read-only deployments share too),
 // but changing permissions always requires a verified identity — without an
@@ -1633,7 +1766,8 @@ router.get('/api/file/permissions', (req, res) => {
   const f = resolveFile(req.query.path);
   if (!f) return res.status(404).json({ error: 'not found' });
   if (!requireReadable(req, res, f.rel)) return;
-  const p = readPerms()[f.rel];
+  // A site page reports, and changes, its site's entry.
+  const p = readPerms()[permKey(f.rel)];
   res.json({
     path: f.doc,
     file: f.rel,
@@ -1653,7 +1787,8 @@ router.put('/api/file/permissions', (req, res) => {
     return res.status(403).json({ error: 'sharing requires a verified identity (TRUST_IDENTITY_HEADER)' });
   }
   const perms = readPerms();
-  const existing = perms[f.rel];
+  const key = permKey(f.rel);
+  const existing = perms[key];
   if (existing && existing.owner && normIdentity(existing.owner) !== normIdentity(identity)) {
     return res.status(403).json({ error: 'only the owner can change sharing' });
   }
@@ -1673,7 +1808,7 @@ router.put('/api/file/permissions', (req, res) => {
     }
     entry.sharedWith = [...new Set(sharedWith.map(normIdentity).filter(Boolean))].slice(0, SHARED_WITH_MAX);
   }
-  perms[f.rel] = entry;
+  perms[key] = entry;
   writePerms(perms);
   audit(req, 'share', `${f.rel} visibility=${visibility} mutations=${entry.mutations || 'everyone'}`);
   recordEvent('shared', f, { author: identity, visibility, mutations: entry.mutations || 'everyone' });
@@ -1718,6 +1853,7 @@ router.put(
     // The permissions entry outlives the file (like its comment store), so a
     // restricted path stays owner-only across delete/re-upload.
     if (!requireMutable(req, res, target.rel)) return;
+    if (refuseSiteFile(res, target.rel)) return;
     const body = Buffer.isBuffer(req.body) ? req.body : Buffer.from(req.body || '');
     if (!body.length) return res.status(400).json({ error: 'empty body' });
     const source = uploadSource(req);
@@ -1909,6 +2045,7 @@ router.post('/api/file/versions/:vid/restore', requireUploads, (req, res) => {
   const f = resolveFile(req.query.path);
   if (!f) return res.status(404).json({ error: 'not found' });
   if (!requireMutable(req, res, f.rel)) return;
+  if (refuseSiteFile(res, f.rel)) return;
   const version = findVersion(f, req.params.vid);
   if (!version) return res.status(404).json({ error: 'version not found' });
   const result = publishFile(req, res, f, fs.readFileSync(version.abs), 'restore');
@@ -1923,6 +2060,7 @@ router.delete(/^\/api\/upload\/(.+)$/, requireUploads, (req, res) => {
   const f = resolveFile(rel);
   if (!f) return res.status(404).json({ error: 'not found' });
   if (!requireMutable(req, res, f.rel)) return;
+  if (refuseSiteFile(res, f.rel)) return;
   fs.unlinkSync(f.abs);
   audit(req, 'delete', f.rel);
   recordEvent('removed', f, { author: eventAuthor(req) });
@@ -1992,10 +2130,12 @@ router.post('/api/move', requireUploads, (req, res) => {
   const f = resolveFile(from);
   if (f) {
     if (!requireMutable(req, res, f.rel)) return;
+    if (refuseSiteFile(res, f.rel)) return;
     const target = resolveUploadTarget(to);
     if (!target) {
       return res.status(400).json({ error: 'invalid destination: must stay inside the served root, contain no hidden segments, and end in a supported extension' });
     }
+    if (refuseSiteFile(res, target.rel)) return;
     if (fs.existsSync(target.abs)) return res.status(409).json({ error: 'destination already exists' });
     // A deleted file's permissions entry outlives it, so moving onto that path
     // needs the same rights as re-uploading there.
@@ -2026,6 +2166,14 @@ router.post('/api/move', requireUploads, (req, res) => {
   if ((dst.rel + '/').startsWith(src.rel + '/')) {
     return res.status(400).json({ error: 'cannot move a folder into itself' });
   }
+  // A whole site moves like any folder; a folder inside one doesn't, and
+  // nothing moves into one.
+  const sites = readSites();
+  if (siteOf(src.rel, sites) && !sites[src.rel]) return refuseSiteFile(res, src.rel);
+  if (refuseSiteFile(res, dst.rel)) return;
+  if (folderClaimed(dst.rel, identityFor(req), perms)) {
+    return res.status(403).json({ error: 'destination holds restricted files, present or deleted, only their owner can replace' });
+  }
   const oldDocs = new Map(listSupportedFiles(src.abs, src.rel).map((rel) => [rel, docPathFor(rel)]));
   // A folder move relocates every descendant, so it needs mutate rights on
   // all of them — one restricted doc owned by someone else blocks the move.
@@ -2047,6 +2195,16 @@ router.post('/api/move', requireUploads, (req, res) => {
     const newDoc = docPathFor(newRel);
     if (newDoc !== oldDoc) recordMove(oldDoc, newDoc);
   }
+  // Sites at or under the folder keep their record and permissions entry,
+  // which is copied like a file's so the old path stays claimed.
+  for (const site of Object.keys(sites)) {
+    if (site !== src.rel && !site.startsWith(src.rel + '/')) continue;
+    const moved = dst.rel + site.slice(src.rel.length);
+    sites[moved] = sites[site];
+    delete sites[site];
+    if (perms[`${site}/`]) perms[`${moved}/`] = perms[`${site}/`];
+  }
+  writeSites(sites);
   writeArchived(archived);
   writePerms(perms);
   audit(req, 'move', `${src.rel}/ -> ${dst.rel}/`);
@@ -2064,12 +2222,415 @@ router.post('/api/archive', requireUploads, (req, res) => {
   const flag = (req.body || {}).archived;
   if (typeof flag !== 'boolean') return res.status(400).json({ error: 'archived (boolean) required' });
   const archived = readArchived();
-  if (flag) archived.add(f.rel);
-  else archived.delete(f.rel);
+  // A site is archived as a whole: every page goes with the one named.
+  const site = siteOf(f.rel);
+  const rels = site ? sitePages(site).map((page) => `${site}/${page}`) : [f.rel];
+  for (const rel of rels) {
+    if (flag) archived.add(rel);
+    else archived.delete(rel);
+  }
   writeArchived(archived);
   audit(req, flag ? 'archive' : 'unarchive', f.rel);
   recordEvent(flag ? 'archived' : 'unarchived', f, { author: eventAuthor(req) });
   res.json({ path: f.doc, file: f.rel, archived: flag });
+});
+
+// ----- Sites -----
+// A site is a folder published as one unit, such as a build's index.html with
+// its CSS and JS bundles. A client uploads file contents as blobs addressed by
+// their SHA-256 (skipping ones the server already has), then publishes a
+// manifest of path -> hash. The server builds the folder in a hidden staging
+// directory and swaps it in, so a reader never sees half a build, and files
+// left out of the manifest are removed. Blobs double as the version store: a
+// site version is a manifest.
+const BLOBS_DIR = path.join(COMMENTS_DIR, 'blobs');
+const SHA256_RE = /^[0-9a-f]{64}$/;
+const SITE_MAX_FILES = 5000;
+// Uploaded blobs no manifest uses yet stay this long, so a publish in
+// progress can still reference them.
+const BLOB_GRACE_MS = 60 * 60 * 1000;
+const bytesEnv = (name, fallback) => {
+  const n = parseInt(process.env[name], 10);
+  return Number.isFinite(n) && n > 0 ? n : fallback;
+};
+// The most a site's files may add up to on disk, counting a repeated file
+// once per path, since each path is its own copy.
+const SITE_MAX_BYTES = bytesEnv('SITE_MAX_BYTES', 200 * 1024 * 1024);
+// The most uploaded contents no site uses yet may take, so uploads that are
+// never published can't fill the disk.
+const PENDING_BLOBS_MAX_BYTES = bytesEnv('PENDING_BLOBS_MAX_BYTES', SITE_MAX_BYTES);
+
+const blobPath = (hash) => path.join(BLOBS_DIR, hash);
+const sha256 = (buf) => crypto.createHash('sha256').update(buf).digest('hex');
+
+function sitePages(site, sites = loadSites()) {
+  return Object.keys(sites[site].files).filter(isSitePage).sort();
+}
+
+// A path inside a site: relative, normalized, and with no hidden segments.
+function siteFilePath(p) {
+  if (typeof p !== 'string' || !p || p.length > 1024 || p.includes('\0') || p.includes('\\')) return null;
+  if (path.posix.normalize(p) !== p) return null;
+  if (p.split('/').some((seg) => !seg || seg === '.' || seg === '..' || seg.startsWith('.') || seg === 'node_modules')) return null;
+  return p;
+}
+
+// Checks a manifest: returns { error } or { files } (sorted, validated).
+function validateManifest(files) {
+  if (!files || typeof files !== 'object' || Array.isArray(files)) return { error: 'files (object of path -> { sha256, size }) required' };
+  const paths = Object.keys(files);
+  if (!paths.length) return { error: 'a site needs at least one file' };
+  if (paths.length > SITE_MAX_FILES) return { error: `a site can have at most ${SITE_MAX_FILES} files` };
+  const out = {};
+  for (const p of paths.sort()) {
+    if (!siteFilePath(p)) return { error: `invalid file path: ${p}` };
+    const entry = files[p];
+    if (!entry || typeof entry.sha256 !== 'string' || !SHA256_RE.test(entry.sha256)) return { error: `invalid sha256 for ${p}` };
+    out[p] = { sha256: entry.sha256, size: fs.existsSync(blobPath(entry.sha256)) ? fs.statSync(blobPath(entry.sha256)).size : null };
+  }
+  const set = new Set(paths);
+  for (const p of paths) {
+    const parts = p.split('/');
+    for (let i = 1; i < parts.length; i++) {
+      if (set.has(parts.slice(0, i).join('/'))) return { error: `${parts.slice(0, i).join('/')} is both a file and a folder` };
+    }
+  }
+  if (!paths.some(isSitePage)) return { error: 'a site needs at least one .html page' };
+  return { files: out };
+}
+
+// Every entry under dir, relative to it, hidden ones included. Anything that
+// isn't a plain file or folder (a symlink, say) is listed with a trailing
+// slash so callers treat it as foreign.
+function listAllEntries(dir, rel = '') {
+  const out = [];
+  for (const e of fs.readdirSync(path.join(dir, rel), { withFileTypes: true })) {
+    const child = rel ? `${rel}/${e.name}` : e.name;
+    if (e.isDirectory()) out.push(...listAllEntries(dir, child));
+    else if (e.isFile()) out.push(child);
+    else out.push(`${child}/`);
+  }
+  return out;
+}
+
+// Hashes a site uses, now or in a kept version; with identity, only sites
+// that identity can read.
+function siteBlobs(identity) {
+  const used = new Set();
+  for (const [name, site] of Object.entries(loadSites())) {
+    if (identity !== undefined && !canReadRel(`${name}/`, identity)) continue;
+    for (const manifest of [site.files, ...(site.versions || []).map((v) => v.files)]) {
+      for (const entry of Object.values(manifest)) used.add(entry.sha256);
+    }
+  }
+  return used;
+}
+
+// Remove blobs no site uses once their grace period is over. Returns the
+// bytes the unused ones still within it take.
+function collectBlobs() {
+  const used = siteBlobs();
+  let pending = 0;
+  let names = [];
+  try {
+    names = fs.readdirSync(BLOBS_DIR);
+  } catch {}
+  const now = Date.now();
+  for (const name of names) {
+    if (used.has(name)) continue;
+    const abs = path.join(BLOBS_DIR, name);
+    try {
+      const stat = fs.statSync(abs);
+      if (now - stat.mtimeMs > BLOB_GRACE_MS) fs.rmSync(abs, { force: true });
+      else pending += stat.size;
+    } catch {}
+  }
+  return pending;
+}
+setInterval(collectBlobs, 10 * 60 * 1000).unref();
+
+function siteSummary(site, record, perms = readPerms()) {
+  const p = perms[`${site}/`];
+  return {
+    path: site,
+    revision: record.revision,
+    publishedAt: record.publishedAt,
+    author: record.author || null,
+    source: record.source || null,
+    visibility: p ? p.visibility : 'everyone',
+    mutations: ownerOnly(p) ? 'owner' : 'everyone',
+    owner: (p && p.owner) || null,
+    pages: sitePages(site).map((page) => ({ path: docPathFor(`${site}/${page}`), file: `${site}/${page}` })),
+  };
+}
+
+// The site a request names in ?path=, or sends 404.
+function requireSite(req, res) {
+  const site = typeof req.query.path === 'string' ? req.query.path.replace(/\/+$/, '') : '';
+  const record = site && loadSites()[site];
+  if (!record || !canRead(req, `${site}/`)) {
+    res.status(404).json({ error: 'site not found' });
+    return null;
+  }
+  return { site, record };
+}
+
+router.post('/api/blobs/missing', requireUploads, (req, res) => {
+  const { hashes } = req.body || {};
+  if (!Array.isArray(hashes) || !hashes.every((h) => typeof h === 'string' && SHA256_RE.test(h))) {
+    return res.status(400).json({ error: 'hashes (array of sha256 hex strings) required' });
+  }
+  // Content only a site this request can't read uses counts as missing, so
+  // the answer doesn't confirm what a private site contains. Re-uploading it
+  // is harmless.
+  const all = siteBlobs();
+  const readable = siteBlobs(identityFor(req));
+  const present = (h) => fs.existsSync(blobPath(h)) && (readable.has(h) || !all.has(h));
+  res.json({ missing: [...new Set(hashes)].filter((h) => !present(h)) });
+});
+
+router.put(/^\/api\/blobs\/([0-9a-f]{64})$/, requireUploads, web.raw({ limit: UPLOAD_MAX_BYTES }), (req, res) => {
+  const hash = req.params[0];
+  const body = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+  if (sha256(body) !== hash) return res.status(400).json({ error: 'body does not match its sha256' });
+  try {
+    fs.mkdirSync(BLOBS_DIR, { recursive: true });
+    if (fs.existsSync(blobPath(hash))) fs.utimesSync(blobPath(hash), new Date(), new Date());
+    else {
+      if (collectBlobs() + body.length > PENDING_BLOBS_MAX_BYTES) {
+        return res.status(507).json({
+          error: `uploaded files waiting to be published would exceed ${PENDING_BLOBS_MAX_BYTES} bytes; publish or wait for unused uploads to expire`,
+          code: 'BLOB_QUOTA',
+        });
+      }
+      writeFileAtomic(blobPath(hash), body);
+    }
+  } catch (err) {
+    return sendWriteError(res, err, 'the blob store (in the comments directory)');
+  }
+  res.json({ sha256: hash, bytes: body.length });
+});
+
+// Build the site folder from a manifest and swap it in. Shared by publish and
+// restore. Sends the response.
+function commitSite(req, res, dir, files, { source, moves = {}, record = null }) {
+  const missing = [...new Set(Object.values(files).map((e) => e.sha256))].filter((h) => !fs.existsSync(blobPath(h)));
+  if (missing.length) return res.status(400).json({ error: 'some file contents were never uploaded', code: 'MISSING_BLOBS', missing });
+  const totalBytes = Object.values(files).reduce((sum, e) => sum + fs.statSync(blobPath(e.sha256)).size, 0);
+  if (totalBytes > SITE_MAX_BYTES) {
+    return res.status(413).json({ error: `the site's files add up to ${totalBytes} bytes, over the ${SITE_MAX_BYTES} byte limit (SITE_MAX_BYTES)`, code: 'SITE_TOO_LARGE' });
+  }
+  const oldFiles = record ? record.files : {};
+  for (const [from, to] of Object.entries(moves)) {
+    if (!isSitePage(from) || !oldFiles[from] || files[from] || !isSitePage(to) || !files[to] || oldFiles[to]) {
+      return res.status(400).json({ error: `invalid move ${from} -> ${to}: it must name a page this publish removes and a new page it adds` });
+    }
+  }
+  // Doc paths depend on which files exist, so take the old ones before the swap.
+  const oldDocs = new Map(Object.keys(oldFiles).filter(isSitePage).map((p) => [p, docPathFor(`${dir.rel}/${p}`)]));
+  const id = newId();
+  const parent = path.dirname(dir.abs);
+  const staging = path.join(parent, `.${path.basename(dir.abs)}.staging-${id}`);
+  const old = path.join(parent, `.${path.basename(dir.abs)}.old-${id}`);
+  try {
+    for (const [p, entry] of Object.entries(files)) {
+      const dest = path.join(staging, p);
+      fs.mkdirSync(path.dirname(dest), { recursive: true });
+      fs.copyFileSync(blobPath(entry.sha256), dest);
+    }
+    const replacing = fs.existsSync(dir.abs);
+    if (replacing) fs.renameSync(dir.abs, old);
+    try {
+      fs.renameSync(staging, dir.abs);
+    } catch (err) {
+      if (replacing) {
+        try {
+          fs.renameSync(old, dir.abs);
+        } catch (rollback) {
+          // Nothing is served now; say where the old build is so an operator
+          // can move it back.
+          if (LOG_COUNTS) countError('site_rollback');
+          else console.error(`[sites] ${dir.rel}: swap and rollback both failed; the previous build is in ${old} (${rollback.code})`);
+        }
+      }
+      throw err;
+    }
+  } catch (err) {
+    fs.rmSync(staging, { recursive: true, force: true });
+    return sendWriteError(res, err, dir.rel);
+  }
+
+  const now = new Date().toISOString();
+  const author = uploadAuthor(req);
+  const sites = readSites();
+  const versions = record ? [...(record.versions || [])] : [];
+  let previousVersion = null;
+  if (record && VERSIONS_KEEP) {
+    previousVersion = newId();
+    versions.push({ id: previousVersion, revision: record.revision, files: record.files, publishedAt: record.publishedAt, author: record.author || null, source: record.source || null, replacedAt: now });
+  }
+  versions.splice(0, Math.max(0, versions.length - VERSIONS_KEEP));
+  const revision = (record ? record.revision : 0) + 1;
+  sites[dir.rel] = { revision, files, publishedAt: now, author, source, versions };
+  writeSites(sites);
+
+  // First identified publish claims the site, as with a document.
+  const perms = readPerms();
+  const archived = readArchived();
+  const identity = identityFor(req);
+  if (identity && !perms[`${dir.rel}/`]) {
+    perms[`${dir.rel}/`] = { owner: identity, visibility: DEFAULT_VISIBILITY };
+    if (DEFAULT_MUTATIONS === 'owner') perms[`${dir.rel}/`].mutations = 'owner';
+  }
+  for (const [from, to] of Object.entries(moves)) {
+    migrateFileMeta(`${dir.rel}/${from}`, `${dir.rel}/${to}`, archived, perms);
+    const newDoc = docPathFor(`${dir.rel}/${to}`);
+    if (newDoc !== oldDocs.get(from)) recordMove(oldDocs.get(from), newDoc);
+  }
+  writePerms(perms);
+  writeArchived(archived);
+
+  const added = Object.keys(files).filter((p) => !oldFiles[p]);
+  const changed = Object.keys(files).filter((p) => oldFiles[p] && oldFiles[p].sha256 !== files[p].sha256);
+  const removed = Object.keys(oldFiles).filter((p) => !files[p]);
+  const movedTo = new Set(Object.values(moves));
+  for (const page of [...added, ...changed].filter(isSitePage)) {
+    const f = resolveFile(`${dir.rel}/${page}`);
+    if (!f) continue;
+    const outcomes = reanchorComments(f);
+    recordEvent('uploaded', f, { author: author || undefined, source, site: dir.rel, updated: changed.includes(page) || movedTo.has(page) });
+    if (outcomes.rewritten) recordEvent('anchors_rewritten', f, { count: outcomes.rewritten, fuzzy: outcomes.fuzzy });
+    if (outcomes.orphaned) recordEvent('anchors_orphaned', f, { count: outcomes.orphaned });
+  }
+  // Removed pages keep their comment stores, like a deleted file; the
+  // publisher hears about any that still have open threads.
+  const removedPages = removed
+    .filter((p) => isSitePage(p) && !moves[p])
+    .map((p) => {
+      const rel = `${dir.rel}/${p}`;
+      return { path: oldDocs.get(p), file: rel, openCount: activeComments(readComments(rel)).filter((c) => !c.resolved).length };
+    })
+    .filter((p) => p.openCount);
+  for (const page of removed.filter((p) => isSitePage(p) && !moves[p])) {
+    recordEvent('removed', { doc: oldDocs.get(page), rel: `${dir.rel}/${page}` }, { author: author || undefined, site: dir.rel });
+  }
+  recordEvent('site_published', { doc: dir.rel, rel: `${dir.rel}/` }, {
+    author: author || undefined, source, revision, added: added.length, changed: changed.length, removed: removed.length,
+  });
+  audit(req, 'site_publish', `${dir.rel}/ revision=${revision} files=${Object.keys(files).length} source=${source}`);
+  // The new build is live and recorded, so failing to clear the old one
+  // doesn't fail the publish; it is a hidden folder nothing serves.
+  try {
+    fs.rmSync(old, { recursive: true, force: true });
+  } catch (err) {
+    if (LOG_COUNTS) countError('site_cleanup');
+    else console.error(`[sites] could not remove ${old}: ${err.code}`);
+  }
+  collectBlobs();
+  res.json({ ...siteSummary(dir.rel, sites[dir.rel], perms), added, changed, removed, removedPages, previousVersion });
+}
+
+// Publish a site. Body: { files: { path: { sha256 } }, revision?, force?,
+// moves?: { oldPage: newPage } }. `revision` is the one the client last saw;
+// a newer one on the server refuses the publish unless `force`.
+router.post('/api/sites/publish', requireUploads, (req, res) => {
+  const dir = resolveDirTarget(typeof req.query.path === 'string' ? req.query.path.replace(/\/+$/, '') : '');
+  if (!dir) return res.status(400).json({ error: 'invalid site path: must be a folder inside the served root with no hidden segments' });
+  const { files, revision = null, force = false, moves = {} } = req.body || {};
+  if (!moves || typeof moves !== 'object' || Array.isArray(moves) || Object.values(moves).some((v) => typeof v !== 'string')) {
+    return res.status(400).json({ error: 'moves must be an object of old page -> new page' });
+  }
+  const sites = loadSites();
+  const record = sites[dir.rel] || null;
+  const other = Object.keys(sites).find((s) => s !== dir.rel && (s.startsWith(dir.rel + '/') || dir.rel.startsWith(s + '/')));
+  if (other) return res.status(400).json({ error: `${dir.rel} would overlap the site ${other}; sites can't nest` });
+  if (!requireMutable(req, res, `${dir.rel}/`)) return;
+  if (folderClaimed(dir.rel, identityFor(req))) {
+    return res.status(403).json({ error: 'folder contains restricted files, present or deleted, only their owner can replace' });
+  }
+  if (fs.existsSync(dir.abs)) {
+    if (!fs.statSync(dir.abs).isDirectory()) return res.status(400).json({ error: `${dir.rel} is a file` });
+    // Publishing replaces the whole folder. It may replace documents (with
+    // force) and the site's own files, but never anything no other route
+    // could change: hidden files such as .git or .env, other file types, or
+    // links.
+    const known = record ? record.files : {};
+    const unknown = listAllEntries(dir.abs).filter((p) => !known[p]);
+    const foreign = unknown.filter((p) => p.endsWith('/') || p.split('/').some((seg) => seg.startsWith('.') || seg === 'node_modules') || !fileKind(p));
+    if (foreign.length) {
+      return res.status(409).json({
+        error: `${dir.rel} holds files that only the server's own disk can manage, so a site can't replace it: ${foreign.slice(0, 20).join(', ')}`,
+        code: 'FOLDER_HAS_OTHER_FILES',
+        files: foreign.map((p) => `${dir.rel}/${p}`),
+      });
+    }
+    if (unknown.length && !force) {
+      return res.status(409).json({
+        error: `${dir.rel} already holds files that publishing a site there would replace; pass force to replace them`,
+        code: 'FOLDER_EXISTS',
+        files: unknown.map((p) => `${dir.rel}/${p}`),
+      });
+    }
+  }
+  if (record && !force && revision !== record.revision) {
+    return res.status(409).json({
+      error: `site changed since this publisher last saw it (now revision ${record.revision})`,
+      code: 'SITE_CONFLICT',
+      path: dir.rel,
+      revision: record.revision,
+      publishedAt: record.publishedAt,
+      author: record.author || null,
+      source: record.source || null,
+    });
+  }
+  const checked = validateManifest(files);
+  if (checked.error) return res.status(400).json({ error: checked.error });
+  commitSite(req, res, dir, checked.files, { source: uploadSource(req), moves, record });
+});
+
+router.get('/api/sites', (req, res) => {
+  const found = requireSite(req, res);
+  if (!found) return;
+  res.json({ ...siteSummary(found.site, found.record), files: found.record.files });
+});
+
+router.get('/api/sites/versions', (req, res) => {
+  const found = requireSite(req, res);
+  if (!found) return;
+  const versions = [...(found.record.versions || [])].reverse().map(({ files, ...v }) => ({ ...v, fileCount: Object.keys(files).length }));
+  res.json({ path: found.site, revision: found.record.revision, publishedAt: found.record.publishedAt, versions });
+});
+
+// Restoring is a publish of the old manifest, so it can be undone the same way.
+router.post('/api/sites/versions/:vid/restore', requireUploads, (req, res) => {
+  const found = requireSite(req, res);
+  if (!found) return;
+  if (!requireMutable(req, res, `${found.site}/`)) return;
+  const version = (found.record.versions || []).find((v) => v.id === req.params.vid);
+  if (!version) return res.status(404).json({ error: 'version not found' });
+  const dir = resolveDirTarget(found.site);
+  commitSite(req, res, dir, version.files, { source: 'restore', record: found.record });
+});
+
+// Delete a site's files and record. Comment stores and the permissions entry
+// stay, as for a deleted file, so republishing the same path brings the
+// threads back and can't be done by someone else when it was restricted.
+router.delete('/api/sites', requireUploads, (req, res) => {
+  const found = requireSite(req, res);
+  if (!found) return;
+  if (!requireMutable(req, res, `${found.site}/`)) return;
+  try {
+    fs.rmSync(path.resolve(ROOT, found.site), { recursive: true, force: true });
+  } catch (err) {
+    return sendWriteError(res, err, found.site);
+  }
+  const sites = readSites();
+  delete sites[found.site];
+  writeSites(sites);
+  collectBlobs();
+  audit(req, 'site_delete', `${found.site}/`);
+  recordEvent('removed', { doc: found.site, rel: `${found.site}/` }, { author: eventAuthor(req), site: found.site });
+  res.json({ ok: true, path: found.site });
 });
 
 router.get(/^\/raw\/(.+)$/, (req, res, next) => {
@@ -2079,12 +2640,16 @@ router.get(/^\/raw\/(.+)$/, (req, res, next) => {
   } catch {
     return res.status(400).send('bad request');
   }
+  // Uploaded scripts are served same-origin; refusing service worker script
+  // fetches keeps one from installing itself over /raw/ and outliving its page.
+  if (req.get('Service-Worker')) return res.status(403).send('service workers are not served');
   const f = resolveAsset(rel);
   if (!f) return res.status(404).send('not found');
   // /raw/ also serves sibling assets (css, fonts) that aren't docs and carry
   // no permissions; anything that IS a doc kind gets the same gate as the
   // rest of the API so restricted pages can't be fetched by real filename.
-  if (fileKind(f.rel) && !canRead(req, f.rel)) return res.status(404).send('not found');
+  // A site's assets share its permissions entry.
+  if ((fileKind(f.rel) || siteOf(f.rel)) && !canRead(req, f.rel)) return res.status(404).send('not found');
   // sendFile keeps a Cache-Control that is already set.
   if (NO_CACHE_PATHS.has(f.rel)) {
     res.set('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');

@@ -117,8 +117,12 @@ let state = { meta: null, comments: [], deletedComments: [], pendingAnchor: null
 
 const POLL_COMMENTS_MS = 5000;
 const POLL_DOC_MS = 15000;
+// How long a page with scripts gets to write its text before the viewer
+// reports which comment anchors it found.
+const ANCHOR_REPORT_DELAY_MS = 2000;
 let lastCommentsEtag = null;
 let lastDocModifiedAt = null;
+let anchorReportTimer = null;
 
 const copyLinkBtn = document.getElementById('copy-link');
 let copyResetTimer = null;
@@ -720,6 +724,7 @@ async function bootstrap() {
   editDocumentBtn.hidden = !state.meta.editable;
   document.getElementById('page-title').textContent = state.meta.title;
   await renderBreadcrumb();
+  renderSitePages();
   document.title = `${state.meta.title} — html-comments`;
 
   if (isImageDoc()) {
@@ -739,6 +744,7 @@ async function bootstrap() {
       restoreFrameScroll(pendingFrameScroll);
       pendingFrameScroll = null;
       applyPendingLocationHash();
+      scheduleAnchorReport();
     });
     frame.src = docUrl();
   }
@@ -797,6 +803,40 @@ async function renderBreadcrumb() {
   cur.className = 'crumb crumb-current';
   cur.textContent = fileName;
   el.appendChild(cur);
+}
+
+// A site page lists the site's pages above its comments, with each page's
+// open comment count, so a reviewer sees feedback across the whole site.
+function renderSitePages() {
+  const nav = document.getElementById('site-pages');
+  const dir = state.meta.site && findDirNode(treeCache, state.meta.site);
+  const pages = [];
+  const visit = (node) => {
+    for (const c of node.children || []) c.type === 'dir' ? visit(c) : pages.push(c);
+  };
+  if (dir) visit(dir);
+  nav.hidden = pages.length < 2;
+  if (nav.hidden) return;
+  nav.innerHTML = '';
+  const title = document.createElement('div');
+  title.className = 'site-pages-title muted';
+  title.textContent = `🌐 Site ${state.meta.site.split('/').pop()}`;
+  nav.appendChild(title);
+  for (const page of pages) {
+    const a = document.createElement('a');
+    a.className = 'site-page' + (page.path === state.meta.path ? ' current' : '');
+    a.href = `v/${encodePath(page.path)}`;
+    a.textContent = page.file.slice(state.meta.site.length + 1);
+    if (page.path === state.meta.path) a.setAttribute('aria-current', 'page');
+    if (page.openCount) {
+      const count = document.createElement('span');
+      count.className = 'site-page-count';
+      count.textContent = page.openCount;
+      count.title = `${page.openCount} open`;
+      a.appendChild(count);
+    }
+    nav.appendChild(a);
+  }
 }
 
 function makeSeparator() {
@@ -2519,6 +2559,38 @@ function textOffsetOf(node, offset, root) {
   return collectText(range.cloneContents()).length;
 }
 
+// Pages with scripts: tell the server which text anchors the running page
+// still contains, so agents reading the API see the same "text changed"
+// state as the viewer. Tied to the version this frame loaded.
+function scheduleAnchorReport() {
+  clearTimeout(anchorReportTimer);
+  if (!state.meta.scripted) return;
+  const modifiedAt = lastDocModifiedAt;
+  anchorReportTimer = setTimeout(() => reportAnchorStatus(modifiedAt), ANCHOR_REPORT_DELAY_MS);
+}
+
+async function reportAnchorStatus(modifiedAt) {
+  const doc = frameDocument();
+  if (!doc || modifiedAt !== lastDocModifiedAt) return;
+  const fullText = collectText(doc.body);
+  const stale = [];
+  const live = [];
+  for (const c of state.comments) {
+    if (isRegionAnchor(c.anchor) || typeof c.anchor.startIdx !== 'number') continue;
+    const found = !!AnchorResolver.resolveAnchor(fullText, c.anchor);
+    if (found && c.anchor.stale) live.push(c.id);
+    else if (!found && !c.anchor.stale) stale.push(c.id);
+  }
+  if (!stale.length && !live.length) return;
+  try {
+    await fetch(`api/file/anchor-status${apiQS}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ modifiedAt, stale, live }),
+    });
+  } catch {}
+}
+
 function collectText(root) {
   let out = '';
   const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, null);
@@ -2572,7 +2644,9 @@ function renderHighlights() {
       doc.body.appendChild(el);
       continue;
     }
-    const r = c.anchor.stale ? null : AnchorResolver.resolveAnchor(fullText, c.anchor);
+    // On a page with scripts the server can't see all the text, so the
+    // running page decides whether the quote is still there.
+    const r = c.anchor.stale && !state.meta.scripted ? null : AnchorResolver.resolveAnchor(fullText, c.anchor);
     c._anchorOrphaned = !r;
     const nearest = r ? null : AnchorResolver.nearestPosition(fullText, c.anchor);
     c._nearestIdx = nearest ? nearest.startIdx : undefined;
@@ -2702,7 +2776,7 @@ function renderSidebar() {
 function renderThread(comment) {
   const wrap = document.createElement('div');
   const deleted = !!comment.deletedAt;
-  const orphaned = comment.anchor.stale || comment._anchorOrphaned;
+  const orphaned = state.meta.scripted ? comment._anchorOrphaned : comment.anchor.stale || comment._anchorOrphaned;
   wrap.className = 'thread' + (comment.resolved ? ' resolved' : '') + (orphaned ? ' orphaned' : '') + (deleted ? ' deleted' : '');
   wrap.dataset.threadId = comment.id;
   wrap.addEventListener('click', (e) => {

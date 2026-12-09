@@ -235,3 +235,44 @@ test('agent CLI fails loudly on unknown commands', async () => {
 after(() => {
   fs.rmSync(ROOT, { recursive: true, force: true });
 });
+
+test('publish <dir> publishes a site, uploading only changed files', async (t) => {
+  const server = app.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const base = `http://127.0.0.1:${server.address().port}`;
+  t.after(() => server.close());
+  const run = async (args, env = {}) => {
+    try {
+      const { stdout } = await exec(process.execPath, [CLI, ...args, '--server', base], { env: { ...process.env, ...env } });
+      return { code: 0, json: JSON.parse(stdout) };
+    } catch (error) {
+      return { code: error.code, json: JSON.parse(error.stdout) };
+    }
+  };
+  const dist = path.join(ROOT, '.state', 'dist');
+  fs.mkdirSync(path.join(dist, 'assets'), { recursive: true });
+  fs.writeFileSync(path.join(dist, 'index.html'), '<link rel="stylesheet" href="assets/app.css"><p>Home</p>');
+  fs.writeFileSync(path.join(dist, 'assets', 'app.css'), 'p{color:red}');
+
+  const first = await run(['publish', dist, '--to', 'apps/demo']);
+  assert.strictEqual(first.code, 0, JSON.stringify(first.json));
+  assert.strictEqual(first.json.site.uploaded, 2);
+  fs.writeFileSync(path.join(dist, 'assets', 'app.css'), 'p{color:blue}');
+  const second = await run(['publish', dist, '--to', 'apps/demo']);
+  assert.strictEqual(second.json.site.uploaded, 1);
+  assert.deepStrictEqual(second.json.site.changed, ['assets/app.css']);
+  assert.strictEqual(await (await fetch(`${base}/raw/apps/demo/assets/app.css`)).text(), 'p{color:blue}');
+
+  // Another publisher that never saw revision 2 is refused until it fetches.
+  const other = { HTML_COMMENTS_STATE: path.join(ROOT, '.state', 'site-other.json') };
+  const refused = await run(['publish', dist, '--to', 'apps/demo'], other);
+  assert.strictEqual(refused.json.error.code, 'PUBLISH_CONFLICT');
+  const out = path.join(ROOT, '.state', 'fetched');
+  assert.strictEqual((await run(['fetch', 'apps/demo', '--out', out], other)).json.revision, 2);
+  assert.strictEqual(fs.readFileSync(path.join(out, 'assets', 'app.css'), 'utf8'), 'p{color:blue}');
+  assert.strictEqual((await run(['publish', dist, '--to', 'apps/demo'], other)).code, 0);
+
+  fs.writeFileSync(path.join(dist, 'index.html'), '<script type="module" src="/assets/index.js"></script>');
+  const absolute = await run(['publish', dist, '--to', 'apps/demo']);
+  assert.strictEqual(absolute.json.error.code, 'ROOT_ABSOLUTE_PATHS');
+});

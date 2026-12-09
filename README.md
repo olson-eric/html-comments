@@ -174,6 +174,7 @@ html-comments reply docs/spec <cid> "Applied" --resolve
 printf 'Applied the requested changes\n' | html-comments reply docs/spec <cid> --stdin --resolve
 html-comments ack <job-id> <lease-id>               # remove completed job
 html-comments publish spec.html --to docs/spec.html
+html-comments publish ./dist --to docs/app        # a folder: one site with its CSS/JS
 html-comments fetch docs/spec --out spec.html       # live copy to merge into
 html-comments versions docs/spec                   # previous versions
 html-comments restore docs/spec <version-id>
@@ -188,6 +189,38 @@ was an in-viewer edit. The `PUBLISH_CONFLICT` error says when the file changed,
 whether it was an in-viewer edit, and by whom. Run `fetch` to download the live
 version, merge your changes into it, and publish again. `--force` overwrites
 anyway, and the replaced content is still kept as a version.
+
+#### Multi-file sites
+
+`publish` with a folder publishes it as one **site**, such as a build's
+`index.html` with its CSS and JS bundles. Its `.html` files become pages with
+viewer URLs and comments; everything else is served beside them through
+`/raw/` and stays out of the file tree, which shows the folder with a 🌐 icon.
+The CLI uploads only files the server doesn't already have, and the server
+swaps the whole build in at once and removes files the folder no longer has,
+so old hashed bundles don't pile up.
+
+- **Asset paths must be relative.** A `src` or `href` starting with `/`
+  resolves against the server root, not the site, so `publish` refuses it.
+  Build with relative paths (`vite build --base ./`) or pass
+  `--allow-absolute`.
+- **Comments stay on their page** across rebuilds as long as the page keeps
+  its path. A publish that removes a page with open comments lists it in
+  `removedPages`. To rename a page, pass `--move old.html=new.html` and its
+  threads, and old links, follow it.
+- **Republish to change a site.** Uploading, deleting, moving, or editing a
+  single page or asset inside it is refused, since the next publish would undo
+  it. Moving, archiving, or deleting the whole folder works.
+- **Conflicts and versions work per site.** The CLI remembers the site
+  revision it last published or fetched and refuses to publish over a newer
+  one; `fetch <site> --out <dir>` downloads the live site. `versions <site>`
+  and `restore <site> <id>` restore pages and assets together.
+- **One permissions entry covers the site,** including its assets under
+  `/raw/`. Sharing and owner-only mode set from any page apply to the whole
+  site: in owner-only mode only the owner can republish, delete, move,
+  archive, or restore it, and only a comment's author can change a comment on
+  any of its pages. A site's first verified publish claims it, with
+  `DEFAULT_VISIBILITY` and `DEFAULT_MUTATIONS` as for a document.
 
 A `reply` from the CLI leaves a resolved thread resolved. Pass `--reopen` to
 reopen it.
@@ -228,6 +261,25 @@ Documents restricted via sharing return 404 on every route (tree, file, comments
 | --- | --- | --- | --- |
 | `GET` | `/api/file/permissions?path=...` | — | Current sharing: `{ visibility: "everyone"\|"shared"\|"private", owner, sharedWith, mutations: "everyone"\|"owner" }` |
 | `PUT` | `/api/file/permissions?path=...` | `{ visibility, sharedWith?, mutations? }` | Set sharing. `mutations: "owner"` turns on owner-only mode; omitting it keeps the current mode. Requires a verified identity; owner-only once the document has one (the first identified upload — or first sharing change — claims ownership). `sharedWith` (array of identities) is required for `visibility: "shared"`. |
+
+### Sites
+
+| Method | Path | Body | Description |
+| --- | --- | --- | --- |
+| `POST` | `/api/blobs/missing` | `{ hashes: [sha256…] }` | Which file contents the server doesn't have yet |
+| `PUT` | `/api/blobs/<sha256>` | raw bytes | Upload file contents; refused if they don't match the hash |
+| `POST` | `/api/sites/publish?path=<folder>` | `{ files: { path: { sha256 } }, revision?, force?, moves? }` | Publish the manifest as the site at `<folder>`. `409 SITE_CONFLICT` when `revision` isn't the current one; `409 FOLDER_EXISTS` when the folder holds other files and `force` isn't set |
+| `GET` | `/api/sites?path=<folder>` | — | Revision, pages, files, and sharing |
+| `GET` | `/api/sites/versions?path=<folder>` | — | Previous site versions, newest first |
+| `POST` | `/api/sites/versions/:vid/restore?path=<folder>` | — | Restore a version; the current site is kept as one |
+| `DELETE` | `/api/sites?path=<folder>` | — | Delete the site's files; comments and sharing are kept |
+
+On a page with scripts, the server can't see text the scripts write, so
+republishing never marks those comments **text changed**. The viewer, which
+runs the page, reports which comments it found with
+`POST /api/file/anchor-status?path=…` (`{ modifiedAt, stale, live }`). The
+report needs uploads enabled and the right to change the page, so on an
+owner-only page only the owner's viewer updates it.
 
 ### Comments
 
@@ -569,6 +621,8 @@ The proxy **must strip inbound copies** of the identity header before setting it
 Evaluating html-comments for a locked-down environment? Start with the one-page [security review guide](docs/SECURITY-REVIEW.md).
 
 Pages render inside an `<iframe sandbox="allow-same-origin allow-scripts allow-popups allow-forms">`. Scripts in the rendered HTML can run; only host pages you trust. Markdown is rendered with HTML escaped and link/image URLs restricted to http(s)/mailto/relative. There is no authentication — put it behind your dev-server's auth (basic auth, Tailscale, etc.) if you want to share with coworkers over the public internet.
+
+Multi-file sites widen what reaches the browser: a site can hold any file type, including scripts, SVG, and XHTML, and `/raw/` serves them from the app's origin. Treat publishing a site like serving HTML: allow it only for people you trust. `/raw/` refuses service-worker script requests, so a site's script can't install a worker that outlives its page. On a deployment where everyone can change unrestricted documents, everyone can also republish or delete an unrestricted site; use owner-only mode or sharing to stop that. A site's total size is capped by `SITE_MAX_BYTES` (default 200 MB), and file contents uploaded for a publish that never happens are capped by `PENDING_BLOBS_MAX_BYTES` (default the same) and removed after an hour.
 
 Per-document sharing is an access-control layer *on top of* the deployment's auth, not a replacement for it: it's only as trustworthy as the identity header your proxy sets, and it does nothing on deployments where requests can reach the app without one.
 
