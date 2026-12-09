@@ -45,8 +45,59 @@ Environment:
 const app = web.createApp();
 const PORT = process.env.PORT || 4747;
 const HOST = process.env.HOST || '0.0.0.0';
-const ROOT = path.resolve(argv[0] || process.env.HTML_DIR || './html');
-const COMMENTS_DIR = path.resolve(process.env.COMMENTS_DIR || path.join(ROOT, '.html-comments'));
+const ROOT = onDiskAbs(path.resolve(argv[0] || process.env.HTML_DIR || './html'));
+const COMMENTS_DIR = onDiskAbs(path.resolve(process.env.COMMENTS_DIR || path.join(ROOT, '.html-comments')));
+
+// On a case-insensitive disk (APFS on macOS, NTFS on Windows), docs/SECRET.html
+// opens docs/secret.html, but permissions, comment stores, and COMMENTS_DIR
+// are matched as exact strings. So every requested path is respelled as its
+// existing segments are stored on disk before any of those lookups. A
+// segment that names an entry without being its stored name (letter case,
+// Unicode normalization, a Windows short name) is matched by inode. The
+// first missing segment ends the walk: nothing below it exists yet.
+// Returns null when an existing segment matches no entry, which fails closed.
+function onDiskSegments(dir, parts) {
+  const out = [];
+  for (let i = 0; i < parts.length; i++) {
+    let name = parts[i];
+    if (name && name !== '.' && name !== '..') {
+      let entries;
+      let alias;
+      try {
+        entries = fs.readdirSync(dir);
+        if (!entries.includes(name)) alias = fs.lstatSync(path.join(dir, name), { bigint: true });
+      } catch {
+        return out.concat(parts.slice(i));
+      }
+      if (alias) {
+        name = entries.find((e) => {
+          try {
+            const st = fs.lstatSync(path.join(dir, e), { bigint: true });
+            return st.ino === alias.ino && st.dev === alias.dev;
+          } catch {
+            return false;
+          }
+        });
+        if (name === undefined) return null;
+      }
+    }
+    out.push(name);
+    dir = path.join(dir, name);
+  }
+  return out;
+}
+
+// rel is a normalized relative path with forward slashes, inside ROOT.
+function onDiskRel(rel) {
+  const parts = onDiskSegments(ROOT, rel.split('/'));
+  return parts && parts.join('/');
+}
+
+function onDiskAbs(abs) {
+  const { root } = path.parse(abs);
+  const parts = onDiskSegments(root, abs.slice(root.length).split(path.sep));
+  return parts ? path.join(root, ...parts) : abs;
+}
 
 // The comment store (comments, permissions.json, events) is app-internal
 // state and must never be readable or writable over HTTP. The default
@@ -350,11 +401,14 @@ function resolveFile(relPath) {
   if (path.isAbsolute(relPath) || relPath.includes('\0')) return null;
   const norm = path.posix.normalize(relPath.replace(/\\/g, '/'));
   if (norm.startsWith('..') || norm.includes('/../')) return null;
-  const tryRel = (rel) => {
+  const tryRel = (candidate) => {
+    if (!fs.existsSync(path.resolve(ROOT, candidate))) return null;
+    const rel = onDiskRel(candidate);
+    if (rel === null) return null;
     const abs = path.resolve(ROOT, rel);
     if (abs !== ROOT && !abs.startsWith(ROOT + path.sep)) return null;
     if (inCommentsDir(abs)) return null;
-    if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) return null;
+    if (!fs.statSync(abs).isFile()) return null;
     const kind = fileKind(abs);
     if (!kind) return null;
     return { abs, rel, kind, doc: docPathFor(rel) };
@@ -371,8 +425,10 @@ function resolveFile(relPath) {
 function resolveAsset(relPath) {
   if (typeof relPath !== 'string' || !relPath) return null;
   if (path.isAbsolute(relPath) || relPath.includes('\0')) return null;
-  const norm = path.posix.normalize(relPath.replace(/\\/g, '/'));
+  let norm = path.posix.normalize(relPath.replace(/\\/g, '/'));
   if (norm.startsWith('..') || norm.includes('/../')) return null;
+  norm = onDiskRel(norm);
+  if (norm === null) return null;
   // Nothing under a hidden name (.git, .env, .html-comments, ...) is served:
   // a served root that is a git checkout must not expose .git/config.
   if (norm.split('/').some((seg) => seg.startsWith('.'))) return null;
@@ -398,8 +454,10 @@ function parentIsFile(abs) {
 function resolveUploadTarget(relPath) {
   if (typeof relPath !== 'string' || !relPath) return null;
   if (path.isAbsolute(relPath) || relPath.includes('\0')) return null;
-  const norm = path.posix.normalize(relPath.replace(/\\/g, '/'));
+  let norm = path.posix.normalize(relPath.replace(/\\/g, '/'));
   if (norm.startsWith('..') || norm.includes('/../')) return null;
+  norm = onDiskRel(norm);
+  if (norm === null) return null;
   if (norm.split('/').some((seg) => !seg || seg.startsWith('.') || seg === 'node_modules')) return null;
   if (!fileKind(norm)) return null;
   const abs = path.resolve(ROOT, norm);
@@ -1985,8 +2043,10 @@ router.delete(/^\/api\/upload\/(.+)$/, requireUploads, (req, res) => {
 function resolveDirTarget(relPath) {
   if (typeof relPath !== 'string' || !relPath) return null;
   if (path.isAbsolute(relPath) || relPath.includes('\0')) return null;
-  const norm = path.posix.normalize(relPath.replace(/\\/g, '/'));
+  let norm = path.posix.normalize(relPath.replace(/\\/g, '/'));
   if (norm.startsWith('..') || norm.includes('/../') || norm === '.') return null;
+  norm = onDiskRel(norm);
+  if (norm === null) return null;
   if (norm.split('/').some((seg) => !seg || seg.startsWith('.') || seg === 'node_modules')) return null;
   const abs = path.resolve(ROOT, norm);
   if (abs === ROOT || !abs.startsWith(ROOT + path.sep)) return null;

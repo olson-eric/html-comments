@@ -4,6 +4,7 @@ Notable changes to html-comments. Versions follow [Semantic Versioning](https://
 
 ## Unreleased
 
+- **Security:** on a case-insensitive disk, such as the macOS and Windows defaults, a request that spelled a path in different letter case, like `docs/SECRET.html`, skipped every permission check. Anyone could read, overwrite, move, or delete private and owner-only docs, and moving a folder named in different case carried off a `COMMENTS_DIR` inside the served root. Every requested path is now respelled as it is stored on disk before permissions and comment stores are looked up. Linux hosts and the container image were not affected unless the content was on a case-insensitive volume.
 - Videos (`.mp4`, `.webm`) are a new file kind. The viewer plays them in the browser's video player, which fetches only the first few seconds until someone presses play, and comments go either on the whole video or on the moment it is paused at (stored as `time` in seconds on the anchor; clicking the comment seeks back to it). Upload accepts them under the same `UPLOAD_MAX_BYTES` cap as other files.
 - Uploading a replacement video flags its timestamped comments as stale (a **video changed** badge in the viewer) until someone re-times them with **Set to current time**. Whole-video comments are left as they are.
 - Replaced videos keep 3 previous versions instead of 20, since each version is a full copy. Set `VIDEO_VERSIONS_KEEP` to change it.
