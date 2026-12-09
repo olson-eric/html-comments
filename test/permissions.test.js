@@ -199,6 +199,48 @@ test('sharing permissions', async (t) => {
     assert.strictEqual(p.visibility, 'private');
     assert.strictEqual(p.owner, CEO);
   });
+
+  await t.test('owner-only mode: everyone reads and comments, only the owner changes the file, only authors change comments', async () => {
+    await fetch(`${base}/api/upload/ceo/rfc.md`, { method: 'PUT', body: '# RFC draft\n', headers: as(CEO) });
+    assert.strictEqual((await setVis('ceo/rfc', CEO, { visibility: 'everyone', mutations: 'bogus' })).status, 400);
+    const set = await (await setVis('ceo/rfc', CEO, { visibility: 'everyone', mutations: 'owner' })).json();
+    assert.strictEqual(set.mutations, 'owner');
+    // Omitting mutations keeps the mode.
+    assert.strictEqual((await (await setVis('ceo/rfc', CEO, { visibility: 'everyone' })).json()).mutations, 'owner');
+
+    const q = '?path=ceo/rfc';
+    assert.strictEqual((await get(`/api/file${q}`)).status, 200);
+    const comment = (user) =>
+      send('POST', `/api/file/comments${q}`, user, { anchor: { startIdx: 0, length: 3, quote: 'RFC' }, text: `from ${user}` });
+    const cfoComment = await (await comment(CFO)).json();
+    const ceoComment = await (await comment(CEO)).json();
+    assert.strictEqual(cfoComment.author, CFO);
+
+    // File mutations: owner only.
+    assert.strictEqual((await fetch(`${base}/api/upload/ceo/rfc.md`, { method: 'PUT', body: 'x', headers: as(CFO) })).status, 403);
+    assert.strictEqual((await fetch(`${base}/api/upload/ceo/rfc`, { method: 'DELETE', headers: as(CFO) })).status, 403);
+    assert.strictEqual((await send('POST', '/api/move', CFO, { from: 'ceo/rfc', to: 'cfo/rfc.md' })).status, 403);
+    assert.strictEqual((await send('POST', `/api/archive${q}`, CFO, { archived: true })).status, 403);
+    assert.strictEqual((await fetch(`${base}/api/upload/ceo/rfc.md`, { method: 'PUT', body: '# RFC v2\n', headers: as(CEO) })).status, 200);
+
+    // Comment text, delete and restore: the author only, not even the doc owner.
+    const cid = (c) => `/api/file/comments/${c.id}${q}`;
+    assert.strictEqual((await send('PATCH', cid(cfoComment), CEO, { text: 'rewritten' })).status, 403);
+    assert.strictEqual((await send('DELETE', cid(cfoComment), CEO)).status, 403);
+    assert.strictEqual((await send('DELETE', cid(ceoComment), CFO)).status, 403);
+    assert.strictEqual((await send('DELETE', cid(cfoComment), undefined)).status, 403);
+    assert.strictEqual((await send('PATCH', cid(cfoComment), CFO, { text: 'edited' })).status, 200);
+    assert.strictEqual((await send('DELETE', cid(cfoComment), CFO)).status, 200);
+    assert.strictEqual((await send('PATCH', cid(cfoComment), CEO, { deleted: false })).status, 403);
+    assert.strictEqual((await send('PATCH', cid(cfoComment), CFO, { deleted: false })).status, 200);
+    // Resolving stays open to every reader.
+    assert.strictEqual((await send('PATCH', cid(cfoComment), EVE, { resolved: true })).status, 200);
+
+    // Turning the mode off restores anyone-can-change.
+    assert.strictEqual((await (await setVis('ceo/rfc', CEO, { visibility: 'everyone', mutations: 'everyone' })).json()).mutations, 'everyone');
+    assert.strictEqual((await send('DELETE', cid(ceoComment), CFO)).status, 200);
+    assert.strictEqual((await send('POST', `/api/archive${q}`, CFO, { archived: false })).status, 200);
+  });
 });
 
 test('the comment store (incl. permissions.json) is unreachable over HTTP', async (t) => {

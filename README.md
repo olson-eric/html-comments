@@ -91,6 +91,8 @@ On deployments with a verified identity (`TRUST_IDENTITY_HEADER`, see below), ev
 
 The viewer grows a **Share** button when you're signed in: pick a level, list people if applicable, save. Ownership is stamped by your first upload of a path (or your first change to its sharing, for unowned files — that's also how you take charge of pre-existing content); only the owner can change a document's sharing or — once it's restricted — overwrite, move, archive, or delete it. Anyone who can *see* a shared document can comment on it: a reviewer who can't comment would defeat the point.
 
+An **Everyone** document can also be put in **owner-only mode** (the Share dialog's **Only I can change the file** box, or `mutations: "owner"` through the API). Everyone can still read it, comment, reply, resolve, and re-attach comments, but only its owner can overwrite, edit in the viewer, move, archive, delete, or restore a version of it. Each comment's text, deletion, and restoration belong to the person who wrote it. The document's owner can't change other people's comments either. Set `DEFAULT_MUTATIONS=owner` to start signed-in uploads in this mode. Like all sharing, this mode only holds when identities are verified: owners and comment authors are matched against `TRUST_IDENTITY_HEADER`, ideally with `REQUIRE_IDENTITY=1`. A request with no identity can never act as an owner or a comment author. Without a verified identity, no document gets an owner, so the mode can't be turned on.
+
 The file tree is the discovery surface, and it's filtered per viewer: `/api/tree` (and the browser UI built on it) lists only what the requesting identity can read — your own documents, ones shared with you, and "everyone" documents, wherever they live in the folder hierarchy. Folders (including the suggested per-user home folders) are organization, not access control; a folder with nothing you can read simply doesn't appear.
 
 Restriction is enforced everywhere the document surfaces: it disappears from the file tree, its viewer link and every API route return 404 (existence isn't leaked), and its events are filtered out of the `/api/updates` change feed for anyone who can't read it. Because agents authenticate as a user (see the deployment section below), an agent sees exactly what the person it's acting for sees.
@@ -224,8 +226,8 @@ Documents restricted via sharing return 404 on every route (tree, file, comments
 
 | Method | Path | Body | Description |
 | --- | --- | --- | --- |
-| `GET` | `/api/file/permissions?path=...` | — | Current sharing: `{ visibility: "everyone"\|"shared"\|"private", owner, sharedWith }` |
-| `PUT` | `/api/file/permissions?path=...` | `{ visibility, sharedWith? }` | Set sharing. Requires a verified identity; owner-only once the document has one (the first identified upload — or first sharing change — claims ownership). `sharedWith` (array of identities) is required for `visibility: "shared"`. |
+| `GET` | `/api/file/permissions?path=...` | — | Current sharing: `{ visibility: "everyone"\|"shared"\|"private", owner, sharedWith, mutations: "everyone"\|"owner" }` |
+| `PUT` | `/api/file/permissions?path=...` | `{ visibility, sharedWith?, mutations? }` | Set sharing. `mutations: "owner"` turns on owner-only mode; omitting it keeps the current mode. Requires a verified identity; owner-only once the document has one (the first identified upload — or first sharing change — claims ownership). `sharedWith` (array of identities) is required for `visibility: "shared"`. |
 
 ### Comments
 
@@ -387,6 +389,7 @@ curl -s "http://localhost:4747/api/updates?since=$SINCE" \
 - `VIDEO_VERSIONS_KEEP` (default `3`) — the same for `.mp4` and `.webm` files, which are large, so they keep fewer.
 - `NO_CACHE_PATHS` (default none) — comma-separated file paths relative to the served directory, e.g. `index.html,reports/latest.html`, that `/raw/` serves with `Cache-Control: no-store` (plus `Pragma: no-cache` and `Expires: 0`), for generated pages a browser must refetch on every load. Other files keep the default `Cache-Control: public, max-age=0`, which revalidates against the file's ETag.
 - `DEFAULT_VISIBILITY` (default `private`) — what a signed-in user's first upload of a path defaults to: `private` (only the uploader until they share it) or `everyone`. Only meaningful alongside `TRUST_IDENTITY_HEADER`; anonymous uploads have no owner and are always visible to everyone.
+- `DEFAULT_MUTATIONS` (default `everyone`) — set to `owner` to start a signed-in user's first upload of a path in [owner-only mode](#sharing). Only meaningful alongside `TRUST_IDENTITY_HEADER`. An unrecognized value stops startup with `{"fatal":"invalid_default_mutations"}`.
 - `TRUST_IDENTITY_HEADER` (default unset) — name of a request header carrying a verified identity, e.g. `X-Forwarded-Email` from an authenticating reverse proxy. When set, the header value stamps authorship on comments, replies, and uploads (overriding any client-supplied name — the UI shows the signed-in name and locks the field), appears in audit logs, `/api/root` reports it (with a derived home-folder suggestion, e.g. `eric.olson@corp.com` → `eric_olson`), and it is the identity that per-document [sharing](#sharing) is evaluated against. **Only set this when an auth proxy in front of the app strips inbound copies of the header** — otherwise any client can spoof it. Leave unset (the default) and authorship stays client-supplied exactly as before.
 
 ### Hardening flags (opt-in)

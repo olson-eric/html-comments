@@ -168,6 +168,15 @@ function verifiedIdentity(req) {
 const DEFAULT_VISIBILITY =
   String(process.env.DEFAULT_VISIBILITY || '').trim().toLowerCase() === 'everyone' ? 'everyone' : 'private';
 
+// DEFAULT_MUTATIONS=owner: a signed-in user's first upload of a path starts in
+// owner-only mode (see canMutateRel and requireCommentAuthor). Like
+// DEFAULT_VISIBILITY, only meaningful alongside TRUST_IDENTITY_HEADER.
+const DEFAULT_MUTATIONS = envChoice(
+  'DEFAULT_MUTATIONS',
+  { '': 'everyone', everyone: 'everyone', owner: 'owner' },
+  'invalid_default_mutations'
+);
+
 function identityFor(req) {
   if (REQUIRE_IDENTITY) return req.verifiedIdentity || null;
   if (!TRUST_IDENTITY_HEADER) return null;
@@ -667,6 +676,7 @@ function writeArchived(set) {
 // header, so agent visibility follows the user whose token the agent holds.
 const PERMS_FILE = path.join(COMMENTS_DIR, 'permissions.json');
 const VISIBILITIES = ['private', 'shared', 'everyone'];
+const MUTATIONS = ['everyone', 'owner'];
 const SHARED_WITH_MAX = 200;
 
 function readPerms() {
@@ -696,12 +706,27 @@ function canRead(req, rel) {
   return canReadRel(rel, identityFor(req));
 }
 
-// File mutations (overwrite, delete, move, archive) on a restricted doc are
-// owner-only. Unrestricted docs keep today's anyone-can-touch behavior.
+// File mutations (overwrite, delete, move, archive, restore) on a restricted
+// doc, or one in owner-only mode, are owner-only. Other docs keep today's
+// anyone-can-touch behavior.
+const ownerOnly = (p) => !!p && p.mutations === 'owner';
+
 function canMutateRel(rel, identity, perms = readPerms()) {
   const p = perms[rel];
-  if (!p || p.visibility === 'everyone') return true;
+  if (!p || (p.visibility === 'everyone' && !ownerOnly(p))) return true;
   return !!identity && normIdentity(p.owner) === normIdentity(identity);
+}
+
+// In owner-only mode, a comment's text, deletion, and restoration belong to its
+// author alone, not even the doc owner. The author is compared against the
+// verified identity: authorFrom stamps that identity on every identified
+// comment, and a request without one can never match.
+function requireCommentAuthor(req, res, rel, comment) {
+  if (!ownerOnly(readPerms()[rel])) return true;
+  const identity = identityFor(req);
+  if (identity && normIdentity(comment.author) === normIdentity(identity)) return true;
+  res.status(403).json({ error: 'only the comment author can change this comment' });
+  return false;
 }
 
 // Restricted docs 404 (not 403) for outsiders so their existence doesn't leak.
@@ -1043,6 +1068,7 @@ router.get('/api/root', (req, res) => {
     uploadsEnabled: UPLOADS_ENABLED,
     uploadMaxBytes: UPLOAD_MAX_BYTES,
     defaultVisibility: DEFAULT_VISIBILITY,
+    defaultMutations: DEFAULT_MUTATIONS,
     identity: user ? { user, home: homeSlugFor(user) } : null,
   });
 });
@@ -1335,6 +1361,7 @@ router.get('/api/file', (req, res) => {
     modifiedAt: stat.mtime.toISOString(),
     archived: readArchived().has(f.rel) || undefined,
     visibility: p ? p.visibility : 'everyone',
+    mutations: ownerOnly(p) ? 'owner' : 'everyone',
     editable: UPLOADS_ENABLED && ['html', 'markdown'].includes(f.kind) && canMutateRel(f.rel, identityFor(req)),
     comments: activeComments(data),
   });
@@ -1535,6 +1562,8 @@ router.patch('/api/file/comments/:cid', (req, res) => {
   if (!comment) return res.status(404).json({ error: 'comment not found' });
   const restoring = req.body.deleted === false && !!comment.deletedAt;
   if (comment.deletedAt && !restoring) return res.status(404).json({ error: 'comment not found' });
+  // Resolve, reopen, and reattach stay open to every reader.
+  if ((typeof req.body.text === 'string' || restoring) && !requireCommentAuthor(req, res, f.rel, comment)) return;
   const wasResolved = comment.resolved;
   if (typeof req.body.resolved === 'boolean' && req.body.resolved !== wasResolved) {
     markResolved(comment, req.body.resolved, identityFor(req));
@@ -1576,6 +1605,7 @@ router.delete('/api/file/comments/:cid', (req, res) => {
   const data = readComments(f.rel);
   const removed = data.comments.find((c) => c.id === req.params.cid);
   if (!removed || removed.deletedAt) return res.status(404).json({ error: 'comment not found' });
+  if (!requireCommentAuthor(req, res, f.rel, removed)) return;
   removed.deletedAt = new Date().toISOString();
   const deletedBy = identityFor(req);
   if (deletedBy) removed.deletedBy = deletedBy;
@@ -1599,6 +1629,7 @@ router.get('/api/file/permissions', (req, res) => {
     visibility: p ? p.visibility : 'everyone',
     owner: (p && p.owner) || null,
     sharedWith: (p && p.sharedWith) || [],
+    mutations: ownerOnly(p) ? 'owner' : 'everyone',
   });
 });
 
@@ -1615,11 +1646,16 @@ router.put('/api/file/permissions', (req, res) => {
   if (existing && existing.owner && normIdentity(existing.owner) !== normIdentity(identity)) {
     return res.status(403).json({ error: 'only the owner can change sharing' });
   }
-  const { visibility, sharedWith } = req.body || {};
+  const { visibility, sharedWith, mutations } = req.body || {};
   if (!VISIBILITIES.includes(visibility)) {
     return res.status(400).json({ error: `visibility must be one of ${VISIBILITIES.join(', ')}` });
   }
+  if (mutations !== undefined && !MUTATIONS.includes(mutations)) {
+    return res.status(400).json({ error: `mutations must be one of ${MUTATIONS.join(', ')}` });
+  }
   const entry = { owner: (existing && existing.owner) || identity, visibility };
+  // Omitting mutations keeps the doc's current mode.
+  if ((mutations || (ownerOnly(existing) ? 'owner' : 'everyone')) === 'owner') entry.mutations = 'owner';
   if (visibility === 'shared') {
     if (!Array.isArray(sharedWith) || sharedWith.some((e) => typeof e !== 'string')) {
       return res.status(400).json({ error: 'sharedWith (array of identity strings) required for visibility "shared"' });
@@ -1628,9 +1664,9 @@ router.put('/api/file/permissions', (req, res) => {
   }
   perms[f.rel] = entry;
   writePerms(perms);
-  audit(req, 'share', `${f.rel} visibility=${visibility}`);
-  recordEvent('shared', f, { author: identity, visibility });
-  res.json({ path: f.doc, file: f.rel, ...entry });
+  audit(req, 'share', `${f.rel} visibility=${visibility} mutations=${entry.mutations || 'everyone'}`);
+  recordEvent('shared', f, { author: identity, visibility, mutations: entry.mutations });
+  res.json({ path: f.doc, file: f.rel, ...entry, mutations: entry.mutations || 'everyone' });
 });
 
 function requireUploads(_req, res, next) {
@@ -1781,13 +1817,16 @@ function publishFile(req, res, target, body, source) {
   // default visibility; an existing entry is never re-stamped.
   const identity = identityFor(req);
   let visibility = 'everyone';
+  let mutations = 'everyone';
   {
     const perms = readPerms();
     if (identity && !perms[target.rel]) {
       perms[target.rel] = { owner: identity, visibility: DEFAULT_VISIBILITY };
+      if (DEFAULT_MUTATIONS === 'owner') perms[target.rel].mutations = 'owner';
       writePerms(perms);
     }
     if (perms[target.rel]) visibility = perms[target.rel].visibility;
+    if (ownerOnly(perms[target.rel])) mutations = 'owner';
   }
   audit(req, updated ? 'update' : 'upload', `${target.rel} ${body.length}b source=${source}`);
   const doc = docPathFor(target.rel);
@@ -1813,6 +1852,7 @@ function publishFile(req, res, target, body, source) {
     bytes: body.length,
     updated,
     visibility,
+    mutations,
     modifiedAt,
     source,
     previousVersion: version ? version.id : null,

@@ -144,6 +144,10 @@ button.theme-toggle {
   background: var(--surface);
   resize: vertical;
 }
+.copy-link-popover label.share-mutations {
+  border-top: 1px solid var(--border);
+  padding-top: 0.5rem;
+}
 .share-popover #share-save {
   align-self: flex-end;
   font-size: 0.85rem;
