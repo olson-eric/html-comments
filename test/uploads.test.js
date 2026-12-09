@@ -200,6 +200,35 @@ test('upload API', async (t) => {
     assert.match(orphan.staleSince, /^\d{4}-\d\d-\d\dT/);
     assert.equal(orphan.quote, 'doomed selection');
 
+    // A page with scripts: the quote is text the script writes, so the
+    // server can't see it and must leave the decision to the viewer.
+    const script = '<script>document.body.append("Built by JS")</script>';
+    await makeDoc('scripted', `Static intro.${script}`);
+    const built = await comment('scripted', { startIdx: 13, length: 11, quote: 'Built by JS', contextBefore: 'Static intro.', contextAfter: '' });
+    await makeDoc('scripted', `Static intro, edited.${script}`);
+    assert.equal((await comments('scripted'))[0].anchor.stale, undefined);
+    const meta = await (await fetch(`${base}/api/file?path=anchors/scripted`)).json();
+    assert.equal(meta.scripted, true);
+    const report = (body) => fetch(`${base}/api/file/anchor-status?path=anchors/scripted`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    // A report about an older version of the page is refused.
+    assert.equal((await report({ modifiedAt: '2000-01-01T00:00:00.000Z', stale: [built.id] })).status, 409);
+    assert.deepEqual(await (await report({ modifiedAt: meta.modifiedAt, stale: [built.id] })).json(), { orphaned: 1, restored: 0 });
+    assert.equal((await comments('scripted'))[0].anchor.stale, true);
+    assert.deepEqual(await (await report({ modifiedAt: meta.modifiedAt, live: [built.id] })).json(), { orphaned: 0, restored: 1 });
+    assert.equal((await comments('scripted'))[0].anchor.stale, undefined);
+    // Static pages are decided by the server alone.
+    const orphanMeta = await (await fetch(`${base}/api/file?path=anchors/orphan`)).json();
+    const staticReport = await fetch(`${base}/api/file/anchor-status?path=anchors/orphan`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ modifiedAt: orphanMeta.modifiedAt, live: [orphanMeta.comments[0].id] }),
+    });
+    assert.equal(staticReport.status, 400);
+
     await makeDoc('manual', 'old selected text');
     const manualComment = await comment('manual', { startIdx: 4, length: 8, quote: 'selected' });
     const newAnchor = { startIdx: 0, length: 3, quote: 'new', contextBefore: '', contextAfter: ' selected text' };

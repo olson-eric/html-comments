@@ -98,6 +98,7 @@ function routeTable(cid) {
     ['POST', `${B}/api/file/comments/${cid}/complete?${q}`, { text: 'done', author: 'Mallory' }],
     ['PATCH', `${B}/api/file/comments/${cid}?${q}`, { resolved: false }],
     ['DELETE', `${B}/api/file/comments/${cid}?${q}`],
+    ['POST', `${B}/api/file/anchor-status?${q}`, { modifiedAt: '', stale: [cid] }],
     ['GET', `${B}/api/file/permissions?${q}`],
     ['PUT', `${B}/api/file/permissions?path=docs/movable`, { visibility: 'everyone' }],
     ['GET', `${B}/api/file/versions?${q}`],

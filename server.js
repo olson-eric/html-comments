@@ -607,6 +607,13 @@ function renderedTextForFile(f) {
   return null;
 }
 
+// An HTML page with scripts can write text the server never sees, so the
+// server can't tell that a quote is gone; only the viewer, which runs the
+// page, can (see /api/file/anchor-status).
+function isScripted(f) {
+  return f.kind === 'html' && /<script\b/i.test(fs.readFileSync(f.abs, 'utf8'));
+}
+
 function reanchorComments(f) {
   // A replaced video may be a new cut, so a timestamped comment's moment may
   // now show something else. Flag those; whole-video comments still apply.
@@ -624,6 +631,7 @@ function reanchorComments(f) {
   }
   const fullText = renderedTextForFile(f);
   if (fullText === null) return { rewritten: 0, orphaned: 0, fuzzy: 0 };
+  const scripted = isScripted(f);
   const data = readComments(f.rel);
   let changed = false;
   let rewritten = 0;
@@ -636,6 +644,7 @@ function reanchorComments(f) {
     const anchor = comment.anchor;
     if (!anchor || anchor.type === 'region' || typeof anchor.startIdx !== 'number') continue;
     const match = resolveAnchor(fullText, anchor);
+    if (!match && scripted) continue;
     if (!match) {
       orphaned++;
       if (!anchor.stale) {
@@ -1374,6 +1383,7 @@ router.get('/api/file', (req, res) => {
     visibility: p ? p.visibility : 'everyone',
     mutations: ownerOnly(p) ? 'owner' : 'everyone',
     editable: UPLOADS_ENABLED && ['html', 'markdown'].includes(f.kind) && canMutateRel(f.rel, identityFor(req)),
+    scripted: isScripted(f) || undefined,
     comments: activeComments(data),
   });
 });
@@ -1623,6 +1633,44 @@ router.delete('/api/file/comments/:cid', (req, res) => {
   writeComments(f.rel, data);
   recordEvent('deleted', f, { commentId: removed.id, author: eventAuthor(req) });
   res.json({ ok: true, comment: removed });
+});
+
+// The viewer reports which text anchors it found in the running page and
+// which it didn't. Only for pages with scripts, where republishing can't
+// decide (see reanchorComments), and only for the version the viewer loaded.
+router.post('/api/file/anchor-status', (req, res) => {
+  const f = resolveFile(req.query.path);
+  if (!f) return res.status(404).json({ error: 'not found' });
+  if (!requireReadable(req, res, f.rel)) return;
+  const { modifiedAt, stale = [], live = [] } = req.body || {};
+  const ids = (v) => Array.isArray(v) && v.every((id) => typeof id === 'string');
+  if (typeof modifiedAt !== 'string' || !ids(stale) || !ids(live)) {
+    return res.status(400).json({ error: 'modifiedAt (string), stale and live (arrays of comment ids) required' });
+  }
+  if (!isScripted(f)) return res.status(400).json({ error: 'anchor status is reported only for HTML pages with scripts' });
+  if (modifiedAt !== fs.statSync(f.abs).mtime.toISOString()) {
+    return res.status(409).json({ error: 'document changed since the viewer loaded it' });
+  }
+  const data = readComments(f.rel);
+  const now = new Date().toISOString();
+  let orphaned = 0;
+  let restored = 0;
+  for (const c of data.comments) {
+    const anchor = c.anchor;
+    if (c.deletedAt || !anchor || anchor.type === 'region' || typeof anchor.startIdx !== 'number') continue;
+    if (stale.includes(c.id) && !anchor.stale) {
+      anchor.stale = true;
+      anchor.staleSince = now;
+      orphaned++;
+    } else if (live.includes(c.id) && anchor.stale) {
+      delete anchor.stale;
+      delete anchor.staleSince;
+      restored++;
+    }
+  }
+  if (orphaned || restored) writeComments(f.rel, data);
+  if (orphaned) recordEvent('anchors_orphaned', f, { count: orphaned });
+  res.json({ orphaned, restored });
 });
 
 // ----- Sharing -----
