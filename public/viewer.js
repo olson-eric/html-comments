@@ -90,6 +90,8 @@ fetch('api/root')
       authorInput.disabled = true;
       authorInput.title = 'Signed in through your organization';
       initShare();
+      // Owner-only docs show comment actions by author, which needs the name.
+      if (state.meta && state.meta.mutations === 'owner') renderSidebar();
     } else if (!authorInput.value.trim()) {
       nameDialog.showModal();
       nameInput.focus();
@@ -555,6 +557,10 @@ const sharePopover = document.getElementById('share-popover');
 const shareEmails = document.getElementById('share-emails');
 const shareSave = document.getElementById('share-save');
 const shareOwnerHint = document.getElementById('share-owner-hint');
+const shareOwnerOnly = document.getElementById('share-owner-only');
+// Shared and private docs are already owner-only for file changes, so the
+// box is offered only for Everyone.
+const shareOwnerOnlyLabel = shareOwnerOnly.closest('label');
 let sharePerms = null;
 
 function initShare() {
@@ -566,6 +572,7 @@ function initShare() {
   for (const radio of sharePopover.querySelectorAll('input[name="share-vis"]')) {
     radio.addEventListener('change', () => {
       shareEmails.hidden = shareVisibility() !== 'shared';
+      shareOwnerOnlyLabel.hidden = shareVisibility() !== 'everyone';
     });
   }
   shareSave.addEventListener('click', saveShare);
@@ -601,6 +608,8 @@ function openSharePopover() {
   if (radio) radio.checked = true;
   shareEmails.value = ((sharePerms && sharePerms.sharedWith) || []).join('\n');
   shareEmails.hidden = v !== 'shared';
+  shareOwnerOnly.checked = !!sharePerms && sharePerms.mutations === 'owner';
+  shareOwnerOnlyLabel.hidden = v !== 'everyone';
   // Docs claimed by someone else are read-only here; the server enforces
   // owner-only writes regardless.
   const owner = sharePerms && sharePerms.owner;
@@ -620,6 +629,8 @@ function closeSharePopover() {
 async function saveShare() {
   const visibility = shareVisibility();
   const body = { visibility };
+  // Without the box, the server keeps the doc's current mode.
+  if (visibility === 'everyone') body.mutations = shareOwnerOnly.checked ? 'owner' : 'everyone';
   if (visibility === 'shared') {
     body.sharedWith = shareEmails.value.split(/[\s,;]+/).map((s) => s.trim()).filter(Boolean);
   }
@@ -636,6 +647,9 @@ async function saveShare() {
   sharePerms = await res.json();
   closeSharePopover();
   refreshShareState();
+  // The mode decides which comment actions this viewer gets.
+  state.meta.mutations = sharePerms.mutations;
+  renderSidebar();
   flash('Sharing updated');
 }
 
@@ -2743,7 +2757,13 @@ function renderThread(comment) {
 
   const actions = document.createElement('div');
   actions.className = 'thread-actions';
+  // In owner-only mode the server lets only a comment's author delete or
+  // restore it, so other viewers don't get those buttons.
+  const mayChange =
+    !state.meta || state.meta.mutations !== 'owner' ||
+    (!!signedInUser && String(comment.author || '').toLowerCase() === signedInUser.toLowerCase());
   if (deleted) {
+    if (!mayChange) return wrap;
     const restoreBtn = document.createElement('button');
     restoreBtn.className = 'secondary';
     restoreBtn.textContent = 'Restore';
@@ -2792,7 +2812,7 @@ function renderThread(comment) {
     });
     actions.appendChild(reattachBtn);
   }
-  actions.appendChild(delBtn);
+  if (mayChange) actions.appendChild(delBtn);
   wrap.appendChild(actions);
   return wrap;
 }

@@ -313,6 +313,7 @@ test('startup fails closed on a missing identity header or an unrecognized flag 
     [{ REQUIRE_IDENTITY: 'required', TRUST_IDENTITY_HEADER: 'X-Forwarded-Email' }, 'invalid_require_identity'],
     [{ COMMENT_TEXT_EDITS: 'disabled' }, 'invalid_comment_text_edits'],
     [{ LOG_MODE: 'count' }, 'invalid_log_mode'],
+    [{ DEFAULT_MUTATIONS: 'owners' }, 'invalid_default_mutations'],
   ];
   for (const [flags, code] of cases) {
     const s = runServer(flags);
