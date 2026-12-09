@@ -724,7 +724,6 @@ async function bootstrap() {
   editDocumentBtn.hidden = !state.meta.editable;
   document.getElementById('page-title').textContent = state.meta.title;
   await renderBreadcrumb();
-  renderSitePages();
   document.title = `${state.meta.title} — html-comments`;
 
   if (isImageDoc()) {
@@ -803,40 +802,6 @@ async function renderBreadcrumb() {
   cur.className = 'crumb crumb-current';
   cur.textContent = fileName;
   el.appendChild(cur);
-}
-
-// A site page lists the site's pages above its comments, with each page's
-// open comment count, so a reviewer sees feedback across the whole site.
-function renderSitePages() {
-  const nav = document.getElementById('site-pages');
-  const dir = state.meta.site && findDirNode(treeCache, state.meta.site);
-  const pages = [];
-  const visit = (node) => {
-    for (const c of node.children || []) c.type === 'dir' ? visit(c) : pages.push(c);
-  };
-  if (dir) visit(dir);
-  nav.hidden = pages.length < 2;
-  if (nav.hidden) return;
-  nav.innerHTML = '';
-  const title = document.createElement('div');
-  title.className = 'site-pages-title muted';
-  title.textContent = `🌐 Site ${state.meta.site.split('/').pop()}`;
-  nav.appendChild(title);
-  for (const page of pages) {
-    const a = document.createElement('a');
-    a.className = 'site-page' + (page.path === state.meta.path ? ' current' : '');
-    a.href = `v/${encodePath(page.path)}`;
-    a.textContent = page.file.slice(state.meta.site.length + 1);
-    if (page.path === state.meta.path) a.setAttribute('aria-current', 'page');
-    if (page.openCount) {
-      const count = document.createElement('span');
-      count.className = 'site-page-count';
-      count.textContent = page.openCount;
-      count.title = `${page.openCount} open`;
-      a.appendChild(count);
-    }
-    nav.appendChild(a);
-  }
 }
 
 function makeSeparator() {
