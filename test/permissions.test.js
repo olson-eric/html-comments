@@ -222,6 +222,8 @@ test('sharing permissions', async (t) => {
     assert.strictEqual((await send('POST', '/api/move', CFO, { from: 'ceo/rfc', to: 'cfo/rfc.md' })).status, 403);
     assert.strictEqual((await send('POST', `/api/archive${q}`, CFO, { archived: true })).status, 403);
     assert.strictEqual((await fetch(`${base}/api/upload/ceo/rfc.md`, { method: 'PUT', body: '# RFC v2\n', headers: as(CEO) })).status, 200);
+    const [version] = (await (await get(`/api/file/versions${q}`, CFO)).json()).versions;
+    assert.strictEqual((await send('POST', `/api/file/versions/${version.id}/restore${q}`, CFO)).status, 403);
 
     // Comment text, delete and restore: the author only, not even the doc owner.
     const cid = (c) => `/api/file/comments/${c.id}${q}`;
@@ -241,6 +243,67 @@ test('sharing permissions', async (t) => {
     assert.strictEqual((await send('DELETE', cid(ceoComment), CFO)).status, 200);
     assert.strictEqual((await send('POST', `/api/archive${q}`, CFO, { archived: false })).status, 200);
   });
+
+  await t.test('a move cannot take over a deleted owner-only path', async () => {
+    const ownerOnlyDoc = async (file) => {
+      await fetch(`${base}/api/upload/${file}`, { method: 'PUT', body: '# Memo\n', headers: as(CEO) });
+      await setVis(file.replace(/\.md$/, ''), CEO, { visibility: 'everyone', mutations: 'owner' });
+    };
+    // File move onto a path whose file was deleted.
+    await ownerOnlyDoc('ceo/memo.md');
+    await fetch(`${base}/api/upload/ceo/memo`, { method: 'DELETE', headers: as(CEO) });
+    await fetch(`${base}/api/upload/eve/memo.md`, { method: 'PUT', body: '# Mine\n', headers: as(EVE) });
+    assert.strictEqual((await send('POST', '/api/move', EVE, { from: 'eve/memo', to: 'ceo/memo.md' })).status, 403);
+
+    // Folder move onto a folder the owner moved away, whose old paths keep their entries.
+    await ownerOnlyDoc('proj/memo.md');
+    assert.strictEqual((await send('POST', '/api/move', CEO, { from: 'proj', to: 'proj2' })).status, 200);
+    await fetch(`${base}/api/upload/evil/memo.md`, { method: 'PUT', body: '# Mine\n', headers: as(EVE) });
+    await setVis('evil/memo', EVE, { visibility: 'everyone' });
+    assert.strictEqual((await send('POST', '/api/move', EVE, { from: 'evil', to: 'proj' })).status, 403);
+    const p = await (await get('/api/file/permissions?path=proj2/memo', EVE)).json();
+    assert.strictEqual(p.owner, CEO);
+  });
+});
+
+test('DEFAULT_MUTATIONS=owner starts signed-in uploads in owner-only mode', async (t) => {
+  const ROOT3 = fs.mkdtempSync(path.join(os.tmpdir(), 'hc-mutations-test-'));
+  const port = 41000 + Math.floor(Math.random() * 9000);
+  const child = spawn(process.execPath, [path.join(__dirname, '..', 'server.js'), ROOT3], {
+    env: {
+      ...process.env,
+      PORT: String(port),
+      HOST: '127.0.0.1',
+      UPLOADS_ENABLED: '1',
+      TRUST_IDENTITY_HEADER: 'X-Test-User',
+      DEFAULT_VISIBILITY: 'everyone',
+      DEFAULT_MUTATIONS: 'owner',
+    },
+    stdio: 'ignore',
+  });
+  t.after(() => {
+    child.kill();
+    fs.rmSync(ROOT3, { recursive: true, force: true });
+  });
+  const base = `http://127.0.0.1:${port}`;
+  let up = false;
+  for (let i = 0; i < 50 && !up; i++) {
+    try {
+      up = (await fetch(`${base}/health`)).ok;
+    } catch {
+      await new Promise((r) => setTimeout(r, 100));
+    }
+  }
+  assert.ok(up, 'server did not start');
+
+  assert.strictEqual((await (await fetch(`${base}/api/root`)).json()).defaultMutations, 'owner');
+  const upload = await (await fetch(`${base}/api/upload/doc.md`, { method: 'PUT', body: '# Doc\n', headers: { 'X-Test-User': 'ceo@corp.com' } })).json();
+  assert.strictEqual(upload.visibility, 'everyone');
+  assert.strictEqual(upload.mutations, 'owner');
+  // Readable by others, but only the owner can change it.
+  assert.strictEqual((await fetch(`${base}/api/file?path=doc`, { headers: { 'X-Test-User': 'cfo@corp.com' } })).status, 200);
+  const overwrite = await fetch(`${base}/api/upload/doc.md`, { method: 'PUT', body: 'x', headers: { 'X-Test-User': 'cfo@corp.com' } });
+  assert.strictEqual(overwrite.status, 403);
 });
 
 test('the comment store (incl. permissions.json) is unreachable over HTTP', async (t) => {

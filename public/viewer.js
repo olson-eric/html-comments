@@ -558,6 +558,9 @@ const shareEmails = document.getElementById('share-emails');
 const shareSave = document.getElementById('share-save');
 const shareOwnerHint = document.getElementById('share-owner-hint');
 const shareOwnerOnly = document.getElementById('share-owner-only');
+// Shared and private docs are already owner-only for file changes, so the
+// box is offered only for Everyone.
+const shareOwnerOnlyLabel = shareOwnerOnly.closest('label');
 let sharePerms = null;
 
 function initShare() {
@@ -569,6 +572,7 @@ function initShare() {
   for (const radio of sharePopover.querySelectorAll('input[name="share-vis"]')) {
     radio.addEventListener('change', () => {
       shareEmails.hidden = shareVisibility() !== 'shared';
+      shareOwnerOnlyLabel.hidden = shareVisibility() !== 'everyone';
     });
   }
   shareSave.addEventListener('click', saveShare);
@@ -605,6 +609,7 @@ function openSharePopover() {
   shareEmails.value = ((sharePerms && sharePerms.sharedWith) || []).join('\n');
   shareEmails.hidden = v !== 'shared';
   shareOwnerOnly.checked = !!sharePerms && sharePerms.mutations === 'owner';
+  shareOwnerOnlyLabel.hidden = v !== 'everyone';
   // Docs claimed by someone else are read-only here; the server enforces
   // owner-only writes regardless.
   const owner = sharePerms && sharePerms.owner;
@@ -623,7 +628,9 @@ function closeSharePopover() {
 
 async function saveShare() {
   const visibility = shareVisibility();
-  const body = { visibility, mutations: shareOwnerOnly.checked ? 'owner' : 'everyone' };
+  const body = { visibility };
+  // Without the box, the server keeps the doc's current mode.
+  if (visibility === 'everyone') body.mutations = shareOwnerOnly.checked ? 'owner' : 'everyone';
   if (visibility === 'shared') {
     body.sharedWith = shareEmails.value.split(/[\s,;]+/).map((s) => s.trim()).filter(Boolean);
   }

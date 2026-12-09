@@ -1665,7 +1665,7 @@ router.put('/api/file/permissions', (req, res) => {
   perms[f.rel] = entry;
   writePerms(perms);
   audit(req, 'share', `${f.rel} visibility=${visibility} mutations=${entry.mutations || 'everyone'}`);
-  recordEvent('shared', f, { author: identity, visibility, mutations: entry.mutations });
+  recordEvent('shared', f, { author: identity, visibility, mutations: entry.mutations || 'everyone' });
   res.json({ path: f.doc, file: f.rel, ...entry, mutations: entry.mutations || 'everyone' });
 });
 
@@ -1982,6 +1982,9 @@ router.post('/api/move', requireUploads, (req, res) => {
       return res.status(400).json({ error: 'invalid destination: must stay inside the served root, contain no hidden segments, and end in a supported extension' });
     }
     if (fs.existsSync(target.abs)) return res.status(409).json({ error: 'destination already exists' });
+    // A deleted file's permissions entry outlives it, so moving onto that path
+    // needs the same rights as re-uploading there.
+    if (!requireMutable(req, res, target.rel)) return;
     fs.mkdirSync(path.dirname(target.abs), { recursive: true });
     fs.renameSync(f.abs, target.abs);
     migrateFileMeta(f.rel, target.rel, archived, perms);
@@ -2014,6 +2017,12 @@ router.post('/api/move', requireUploads, (req, res) => {
   const identity = identityFor(req);
   if ([...oldDocs.keys()].some((rel) => !canMutateRel(rel, identity, perms))) {
     return res.status(403).json({ error: 'folder contains restricted files only their owner can move' });
+  }
+  // Each destination path may still hold a deleted file's permissions entry.
+  const newRels = [...oldDocs.keys()].map((rel) => dst.rel + rel.slice(src.rel.length));
+  if (newRels.some((rel) => !canReadRel(rel, identity, perms))) return res.status(404).json({ error: 'not found' });
+  if (newRels.some((rel) => !canMutateRel(rel, identity, perms))) {
+    return res.status(403).json({ error: 'destination contains paths only their owner can write' });
   }
   fs.mkdirSync(path.dirname(dst.abs), { recursive: true });
   fs.renameSync(src.abs, dst.abs);
