@@ -3,7 +3,6 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { spawn } = require('child_process');
-const crypto = require('crypto');
 
 const DEFAULT_SERVER = process.env.HTML_COMMENTS_URL || 'http://localhost:4747';
 const DEFAULT_HEADERS = process.env.HTML_COMMENTS_TOKEN
@@ -125,106 +124,6 @@ function conflictError(body, target) {
   return error;
 }
 
-// Every file under dir, as posix paths relative to it, skipping hidden names
-// and node_modules (the server refuses those in a site).
-function listFiles(dir, rel = '') {
-  const out = [];
-  for (const e of fs.readdirSync(path.join(dir, rel), { withFileTypes: true })) {
-    if (e.name.startsWith('.') || e.name === 'node_modules') continue;
-    const child = rel ? `${rel}/${e.name}` : e.name;
-    if (e.isDirectory()) out.push(...listFiles(dir, child));
-    else if (e.isFile()) out.push(child);
-  }
-  return out.sort();
-}
-
-// src/href values starting with a single "/" resolve against the app root,
-// not the site folder, so they break once the site is published.
-function rootAbsoluteRefs(dir, files) {
-  const found = [];
-  for (const file of files.filter((f) => /\.html?$/i.test(f))) {
-    const html = fs.readFileSync(path.join(dir, file), 'utf8');
-    for (const m of html.matchAll(/\b(?:src|href)\s*=\s*["']?(\/(?!\/)[^"'\s>]*)/gi)) found.push(`${file}: ${m[1]}`);
-  }
-  return found;
-}
-
-async function siteInfo(server, folder) {
-  try {
-    return await request(server, '/api/sites', {}, { path: folder });
-  } catch (error) {
-    if (error.code === 'HTTP_404') return null;
-    throw error;
-  }
-}
-
-async function publishSite(server, dir, args) {
-  const to = (takeOption(args, '--to', null) || path.basename(path.resolve(dir))).replace(/\/+$/, '');
-  const force = takeFlag(args, '--force');
-  const allowAbsolute = takeFlag(args, '--allow-absolute');
-  const moves = {};
-  for (let move; (move = takeOption(args, '--move', null));) {
-    const [from, dest] = move.split('=');
-    if (!from || !dest) throw new Error('--move takes old.html=new.html');
-    moves[from] = dest;
-  }
-  if (args.length) throw new Error(`unknown argument: ${args[0]}`);
-  const paths = listFiles(dir);
-  const absolute = allowAbsolute ? [] : rootAbsoluteRefs(dir, paths);
-  if (absolute.length) {
-    const error = new Error(`${absolute.length} reference(s) start with "/", which would load from the server root instead of the site: ${absolute.slice(0, 5).join(', ')}`);
-    error.code = 'ROOT_ABSOLUTE_PATHS';
-    error.hint = 'Build with relative asset paths (for Vite, `vite build --base ./`), or pass --allow-absolute to publish anyway.';
-    error.details = { references: absolute };
-    throw error;
-  }
-  const contents = new Map();
-  const files = {};
-  for (const p of paths) {
-    const body = fs.readFileSync(path.join(dir, p));
-    const hash = crypto.createHash('sha256').update(body).digest('hex');
-    contents.set(hash, body);
-    files[p] = { sha256: hash };
-  }
-  const { missing } = await request(server, '/api/blobs/missing', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ hashes: [...contents.keys()] }),
-  });
-  for (const hash of missing) {
-    await request(server, `/api/blobs/${hash}`, { method: 'PUT', body: contents.get(hash) });
-  }
-  const key = stateKey(server, `${to}/`);
-  const seen = readState()[key];
-  let result;
-  try {
-    result = await request(server, '/api/sites/publish', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-Upload-Source': 'cli', 'X-Upload-Author': encodeURIComponent(DEFAULT_AUTHOR) },
-      body: JSON.stringify({ files, revision: typeof seen === 'number' ? seen : null, force, moves }),
-    }, { path: to });
-  } catch (error) {
-    if (error.body?.code === 'SITE_CONFLICT') {
-      const b = error.body;
-      error.code = 'PUBLISH_CONFLICT';
-      error.message = `The site ${to} is at revision ${b.revision} (published ${b.publishedAt}${b.author ? ` by ${b.author}` : ''}), which this publisher has not seen. Nothing was overwritten.`;
-      error.hint = `Run \`html-comments fetch ${to} --out <dir>\` to download the live site and merge, or add --force to replace it; the replaced site is kept and \`html-comments versions ${to}\` lists it.`;
-      error.details = b;
-    } else if (error.body?.code === 'FOLDER_EXISTS') {
-      error.hint = `Add --force to replace the files in ${to} with the site.`;
-    }
-    throw error;
-  }
-  remember(server, `${to}/`, result.revision);
-  const base = server.replace(/\/+$/, '');
-  const index = result.pages.find((p) => /(^|\/)index$/.test(p.path)) || result.pages[0];
-  const notes = [`Open ${base}/v/${encodePath(index.path)} for review.`];
-  if (result.removedPages.length) {
-    notes.push(`${result.removedPages.length} removed page(s) still have open comments: ${result.removedPages.map((p) => p.file).join(', ')}. If a page was renamed, publish again with --move old.html=new.html to carry its threads.`);
-  }
-  return output({ site: { ...result, uploaded: missing.length }, next_step: notes.join(' ') });
-}
-
 function readStdin() {
   return new Promise((resolve, reject) => {
     let input = '';
@@ -252,10 +151,9 @@ function help() {
       'html-comments reply <doc> <comment-id> <text> [--resolve] [--reopen] [--stdin]': 'Reply, optionally resolving atomically; a reply leaves a resolved thread resolved unless --reopen is passed',
       'html-comments resolve <doc> <comment-id>': 'Resolve a comment thread',
       'html-comments publish <file> [--to path] [--force]': 'Publish or update an artifact; refuses to overwrite changes made since this publisher last wrote or fetched it unless --force',
-      'html-comments publish <dir> [--to folder] [--force] [--move old.html=new.html] [--allow-absolute]': 'Publish a folder (such as a build\'s output) as one site: .html files become pages with comments, everything else is served beside them. Uploads only changed files, removes files the folder no longer has, and refuses asset paths starting with "/" unless --allow-absolute. --move carries a renamed page\'s comments',
-      'html-comments fetch <doc> --out <file> [--version id]': 'Download the live file (or a previous version) so local changes can be merged into it; for a site, --out is a folder',
-      'html-comments versions <doc|site>': 'List previous versions kept when uploads replaced the file or site',
-      'html-comments restore <doc|site> <version-id>': 'Restore a previous version (the current one is kept as a version too); a site restores pages and assets together',
+      'html-comments fetch <doc> --out <file> [--version id]': 'Download the live file (or a previous version) so local changes can be merged into it',
+      'html-comments versions <doc>': 'List previous versions kept when uploads replaced the file',
+      'html-comments restore <doc> <version-id>': 'Restore a previous version (the current one is kept as a version too)',
       'html-comments updates [--since ISO-time]': 'Read activity',
       'html-comments open <doc>': 'Print the browser review URL',
     },
@@ -429,15 +327,6 @@ async function main() {
   }
 
   if (command === 'publish') {
-    // The positional argument, skipping option values such as `--to docs`.
-    const rest = [...args];
-    takeOption(rest, '--to', null);
-    while (takeOption(rest, '--move', null));
-    const dirArg = rest.find((a) => !a.startsWith('--'));
-    if (dirArg && fs.existsSync(dirArg) && fs.statSync(dirArg).isDirectory()) {
-      args.splice(args.indexOf(dirArg), 1);
-      return publishSite(server, dirArg, args);
-    }
     const to = takeOption(args, '--to', null);
     const force = takeFlag(args, '--force');
     const file = args.shift();
@@ -464,34 +353,6 @@ async function main() {
     const version = takeOption(args, '--version', null);
     const doc = args.shift();
     if (!doc || !out || args.length) throw new Error('usage: html-comments fetch <doc> --out <file> [--version id]');
-    const site = version ? null : await siteInfo(server, doc);
-    if (site) {
-      fs.mkdirSync(out, { recursive: true });
-      const root = path.resolve(out);
-      for (const p of Object.keys(site.files)) {
-        // Paths come from the server: never write outside --out.
-        const dest = path.resolve(root, p);
-        const safe = !p.includes('\\') && path.posix.normalize(p) === p
-          && !p.split('/').some((seg) => !seg || seg === '..' || seg.startsWith('.'))
-          && dest.startsWith(root + path.sep);
-        if (!safe) {
-          const error = new Error(`the server listed an unsafe file path in the site: ${JSON.stringify(p)}; nothing more was written`);
-          error.code = 'UNSAFE_SITE_PATH';
-          throw error;
-        }
-        fs.mkdirSync(path.dirname(dest), { recursive: true });
-        fs.writeFileSync(dest, await request(server, `/raw/${encodePath(`${site.path}/${p}`)}`, { raw: true }));
-      }
-      // Seeing the live site lets the next publish replace it.
-      remember(server, `${site.path}/`, site.revision);
-      return output({
-        site: site.path,
-        revision: site.revision,
-        out,
-        files: Object.keys(site.files).length,
-        next_step: `Merge your changes into ${out} (or into your source and rebuild), then run \`html-comments publish <dir> --to ${site.path}\`.`,
-      });
-    }
     const meta = await request(server, '/api/file', {}, { path: doc });
     const content = version
       ? await request(server, `/api/file/versions/${encodeURIComponent(version)}/raw`, { raw: true }, { path: doc })
@@ -515,14 +376,6 @@ async function main() {
   if (command === 'versions') {
     const doc = args.shift();
     if (!doc || args.length) throw new Error('usage: html-comments versions <doc>');
-    if (await siteInfo(server, doc)) {
-      const result = await request(server, '/api/sites/versions', {}, { path: doc });
-      result.count = result.versions.length;
-      result.next_step = result.count
-        ? `Run \`html-comments restore ${result.path} <id>\` to restore one; pages and assets come back together.`
-        : 'No previous versions are kept for this site.';
-      return output(result);
-    }
     const result = await request(server, '/api/file/versions', {}, { path: doc });
     result.count = result.versions.length;
     result.next_step = result.count
@@ -534,14 +387,6 @@ async function main() {
   if (command === 'restore') {
     const [doc, version, ...rest] = args;
     if (!doc || !version || rest.length) throw new Error('usage: html-comments restore <doc> <version-id>');
-    if (await siteInfo(server, doc)) {
-      const result = await request(server, `/api/sites/versions/${encodeURIComponent(version)}/restore`, {
-        method: 'POST',
-        headers: { 'X-Upload-Author': encodeURIComponent(DEFAULT_AUTHOR) },
-      }, { path: doc });
-      remember(server, `${result.path}/`, result.revision);
-      return output({ site: result, next_step: `Restored as revision ${result.revision}. The replaced site is kept as version ${result.previousVersion}.` });
-    }
     const result = await request(server, `/api/file/versions/${encodeURIComponent(version)}/restore`, {
       method: 'POST',
       headers: { 'X-Upload-Author': encodeURIComponent(DEFAULT_AUTHOR) },
