@@ -2,6 +2,12 @@
 
 Notable changes to html-comments. Versions follow [Semantic Versioning](https://semver.org/). Each release is a `vX.Y.Z` git tag that matches `version` in `package.json` and both `version` and `appVersion` in the Helm chart; pushing the tag builds and publishes the signed image `ghcr.io/olson-eric/html-comments:X.Y.Z` and chart `oci://ghcr.io/olson-eric/charts/html-comments:X.Y.Z`.
 
+## Unreleased
+
+- Videos (`.mp4`, `.webm`) are a new file kind. The viewer plays them in the browser's video player, which fetches only the first few seconds until someone presses play, and comments go either on the whole video or on the moment it is paused at (stored as `time` in seconds on the anchor; clicking the comment seeks back to it). Upload accepts them under the same `UPLOAD_MAX_BYTES` cap as other files.
+- Uploading a replacement video flags its timestamped comments as stale (a **video changed** badge in the viewer) until someone re-times them with **Set to current time**. Whole-video comments are left as they are.
+- Replaced videos keep 3 previous versions instead of 20, since each version is a full copy. Set `VIDEO_VERSIONS_KEEP` to change it.
+
 ## 0.1.2 (2026-12-07)
 
 This release fixes a security vulnerability. Upgrade from 0.1.0 or 0.1.1.

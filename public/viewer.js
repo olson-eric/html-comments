@@ -12,6 +12,8 @@ const frame = document.getElementById('page-frame');
 const imageStage = document.getElementById('image-stage');
 const pageImage = document.getElementById('page-image');
 const imageOverlay = document.getElementById('image-overlay');
+const videoStage = document.getElementById('video-stage');
+const pageVideo = document.getElementById('page-video');
 const pdfStage = document.getElementById('pdf-stage');
 const pdfPages = document.getElementById('pdf-pages');
 const pdfLoading = document.getElementById('pdf-loading');
@@ -282,7 +284,7 @@ function viewerLink(hash) {
 }
 
 function frameDocument() {
-  if (!state.meta || isImageDoc() || isPdfDoc()) return null;
+  if (!state.meta || isImageDoc() || isPdfDoc() || isVideoDoc()) return null;
   const doc = frame.contentDocument;
   return doc && doc.body ? doc : null;
 }
@@ -710,6 +712,8 @@ async function bootstrap() {
     setupImageMode();
   } else if (isPdfDoc()) {
     setupPdfMode();
+  } else if (isVideoDoc()) {
+    setupVideoMode();
   } else {
     frame.addEventListener('load', () => {
       // A reloaded document may have moved the linked text.
@@ -899,7 +903,7 @@ function makeMenuFile(node) {
   const a = document.createElement('a');
   a.className = 'folder-menu-item' + (node.path === state.meta.path ? ' current' : '');
   a.href = `v/${encodePath(node.path)}`;
-  const icon = { html: '📄', markdown: '📝', json: '🔢', pdf: '📕', image: '🖼️' }[node.kind] || '📄';
+  const icon = { html: '📄', markdown: '📝', json: '🔢', pdf: '📕', image: '🖼️', video: '🎬' }[node.kind] || '📄';
   const badge = node.openCount > 0
     ? `<span class="badge badge-open" title="${node.openCount} open / ${node.commentCount} total">${node.openCount}</span>`
     : node.commentCount > 0
@@ -922,6 +926,10 @@ function isImageDoc() {
 
 function isPdfDoc() {
   return state.meta && state.meta.kind === 'pdf';
+}
+
+function isVideoDoc() {
+  return state.meta && state.meta.kind === 'video';
 }
 
 // /raw/ and /render/ address the real file (meta.file, extension and all),
@@ -1082,6 +1090,8 @@ async function pollDocument() {
       pageImage.src = `${docUrl()}?_t=${Date.now()}`;
     } else if (isPdfDoc()) {
       setupPdfMode(`${docUrl()}?_t=${Date.now()}`, pdfStage.scrollTop);
+    } else if (isVideoDoc()) {
+      pageVideo.src = `${docUrl()}?_t=${Date.now()}`;
     } else {
       pendingFrameScroll = captureFrameScroll();
       frame.src = `${docUrl()}?_t=${Date.now()}`;
@@ -1887,6 +1897,48 @@ function setupImageMode() {
   });
 }
 
+// Video mode: the browser streams the file from /raw/ with range requests,
+// fetching only its metadata until someone presses play. Comments cover the
+// whole video, stored as a region spanning the full frame so agents and the
+// API treat them like any other region comment.
+function setupVideoMode() {
+  frame.hidden = true;
+  videoStage.hidden = false;
+  const darkToggleLabel = darkPageToggle.closest('.toggle');
+  if (darkToggleLabel) darkToggleLabel.hidden = true;
+  pageVideo.addEventListener('loadedmetadata', applyPendingLocationHash, { once: true });
+  pageVideo.src = docUrl();
+  renderSidebar();
+  const commentAtTime = document.getElementById('comment-at-time');
+  const showTime = () => { commentAtTime.textContent = `⏱ Comment at ${formatVideoTime(pageVideo.currentTime)}`; };
+  pageVideo.addEventListener('timeupdate', showTime);
+  pageVideo.addEventListener('seeked', showTime);
+  const startComment = (atTime) => {
+    state.pendingAnchor = videoAnchor(atTime);
+    openComposerForNewComment(state.pendingAnchor);
+  };
+  commentAtTime.addEventListener('click', () => startComment(true));
+  document.getElementById('comment-on-video').addEventListener('click', () => startComment(false));
+}
+
+// The whole video, or (atTime) the moment it is paused at.
+function videoAnchor(atTime) {
+  const anchor = { type: 'region', x: 0, y: 0, w: 1, h: 1 };
+  if (pageVideo.videoWidth) Object.assign(anchor, { imageWidth: pageVideo.videoWidth, imageHeight: pageVideo.videoHeight });
+  if (atTime) {
+    pageVideo.pause();
+    anchor.time = Math.round(pageVideo.currentTime * 1000) / 1000;
+  }
+  return anchor;
+}
+
+// 75.4 → "1:15", 3725 → "1:02:05".
+function formatVideoTime(seconds) {
+  const s = Math.floor(seconds || 0);
+  const mmss = `${Math.floor((s % 3600) / 60)}:${String(s % 60).padStart(2, '0')}`;
+  return s >= 3600 ? `${Math.floor(s / 3600)}:${mmss.padStart(5, '0')}` : mmss;
+}
+
 // PDF mode renders pages locally with PDF.js. Comments use page-specific
 // rectangular regions, which remain stable as pages scale to fit the pane.
 // Only pages near the viewport retain a rasterized canvas, keeping long PDFs
@@ -2189,9 +2241,10 @@ function isRegionAnchor(anchor) {
 
 function anchorLabel(anchor) {
   if (!isRegionAnchor(anchor)) return truncate(anchor && anchor.quote, 140);
+  if (isVideoDoc()) return typeof anchor.time === 'number' ? `⏱ At ${formatVideoTime(anchor.time)}` : '🎬 Whole video';
   const pct = (v) => `${Math.round(v * 100)}%`;
   const page = anchor.pageNumber ? `Page ${anchor.pageNumber} · ` : '';
-  return `${page}Region at ${pct(anchor.x)}, ${pct(anchor.y)} · ${pct(anchor.w)} × ${pct(anchor.h)}`;
+  return `📐 ${page}Region at ${pct(anchor.x)}, ${pct(anchor.y)} · ${pct(anchor.w)} × ${pct(anchor.h)}`;
 }
 
 // Best-effort dark rendering of the document inside the iframe. Many HTML
@@ -2302,7 +2355,7 @@ function openComposerForNewComment(anchor) {
   host.className = 'thread composer-host';
   const composer = composerTemplate.content.firstElementChild.cloneNode(true);
   composer.querySelector('.composer-quote').textContent = isRegionAnchor(anchor)
-    ? `📐 ${anchorLabel(anchor)}`
+    ? anchorLabel(anchor)
     : `“${truncate(anchor.quote, 140)}”`;
   const ta = composer.querySelector('textarea');
   ta.focus();
@@ -2476,6 +2529,7 @@ function clearHighlights() {
 function renderHighlights() {
   if (isImageDoc()) return renderImageHighlights();
   if (isPdfDoc()) return renderPdfHighlights();
+  if (isVideoDoc()) return;
   const doc = frame.contentDocument;
   if (!doc || !doc.body) return;
   clearHighlights();
@@ -2616,6 +2670,8 @@ function renderSidebar() {
       ? 'No comments yet. Drag a box on the image to add one.'
       : isPdfDoc()
       ? 'No comments yet. Drag a box on a PDF page to add one.'
+      : isVideoDoc()
+      ? 'No comments yet. Pause where you want to comment and click Comment at, or comment on the whole video.'
       : 'No comments yet. Select text, or drag a box on an image, to add one.';
     commentsList.appendChild(empty);
     return;
@@ -2640,12 +2696,12 @@ function renderThread(comment) {
     setActiveComment(comment.id, { scrollFrame: true });
   });
   const quoteHtml = isRegionAnchor(comment.anchor)
-    ? `📐 ${escapeHtml(anchorLabel(comment.anchor))}`
+    ? escapeHtml(anchorLabel(comment.anchor))
     : `“${escapeHtml(truncate(comment.anchor.quote, 140))}”`;
   const header = document.createElement('div');
   header.className = 'thread-header';
   header.innerHTML = `
-    <div class="thread-quote">${quoteHtml}${orphaned ? '<span class="orphan-badge">text changed</span>' : ''}${deleted ? '<span class="deleted-badge">deleted</span>' : ''}</div>
+    <div class="thread-quote">${quoteHtml}${orphaned ? `<span class="orphan-badge">${isVideoDoc() ? 'video changed' : 'text changed'}</span>` : ''}${deleted ? '<span class="deleted-badge">deleted</span>' : ''}</div>
     <div class="thread-meta">
       <strong>${escapeHtml(comment.author)}</strong>
       ${comment.question ? '<span class="question-badge" title="The agent answers in a reply instead of editing">Question</span>' : ''}
@@ -2657,7 +2713,9 @@ function renderThread(comment) {
   if (orphaned) {
     const notice = document.createElement('div');
     notice.className = 'orphan-notice';
-    notice.textContent = isRegionAnchor(comment.anchor)
+    notice.textContent = isVideoDoc()
+      ? 'The video was replaced after this comment, so this moment may now show something else. Check it, scrub to the right moment if needed, then click Set to current time.'
+      : isRegionAnchor(comment.anchor)
       ? isPdfDoc()
         ? 'The selected page is no longer in this version of the PDF, so there is no region to show.'
         : 'The selected image is no longer in this version of the document, so there is no region to show.'
@@ -2714,7 +2772,14 @@ function renderThread(comment) {
   actions.appendChild(replyBtn);
   actions.appendChild(resolveBtn);
   actions.appendChild(linkBtn);
-  if (orphaned) {
+  if (orphaned && isVideoDoc()) {
+    const retimeBtn = document.createElement('button');
+    retimeBtn.className = 'secondary';
+    retimeBtn.textContent = 'Set to current time';
+    retimeBtn.title = 'Attach this comment to the moment the video is paused at';
+    retimeBtn.addEventListener('click', () => reattachComment(comment.id, videoAnchor(true)));
+    actions.appendChild(retimeBtn);
+  } else if (orphaned) {
     const reattachBtn = document.createElement('button');
     reattachBtn.className = 'secondary';
     reattachBtn.textContent = 'Re-attach';
@@ -2759,6 +2824,8 @@ function openReplyBox(threadEl, commentId) {
 
 function positionSortKey(comment) {
   const anchor = comment.anchor;
+  // Whole-video comments first, then timestamped ones in playback order.
+  if (isVideoDoc()) return typeof anchor.time === 'number' ? 1 + anchor.time : 0;
   if (isRegionAnchor(anchor)) return (anchor.pageNumber || anchor.imageIndex || 0) * 1e9 + anchor.y * 1e6 + anchor.x * 1e3;
   // A comment whose text is gone sorts where its nearest-position marker sits.
   if (typeof comment._nearestIdx === 'number') return comment._nearestIdx;
@@ -2794,6 +2861,15 @@ function setActiveComment(commentId, opts = {}) {
       }
     }
   }
+  if (isVideoDoc()) {
+    pageVideo.classList.toggle('hc-active', !!commentId);
+    const comment = commentId && state.comments.find((c) => c.id === commentId);
+    if (comment && typeof comment.anchor.time === 'number' && opts.scrollFrame) {
+      pageVideo.pause();
+      pageVideo.currentTime = comment.anchor.time;
+    }
+    if (commentId && opts.scrollFrame) pageVideo.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  }
   if (isPdfDoc()) {
     pdfPages.querySelectorAll('.hc-region.hc-active').forEach((el) => el.classList.remove('hc-active'));
     if (commentId) {
@@ -2805,7 +2881,7 @@ function setActiveComment(commentId, opts = {}) {
     }
   }
   const doc = frame.contentDocument;
-  if (doc && !isImageDoc() && !isPdfDoc()) {
+  if (doc && !isImageDoc() && !isPdfDoc() && !isVideoDoc()) {
     doc.querySelectorAll('.hc-highlight.hc-active, .hc-nearest.hc-active, .hc-image-region.hc-active').forEach((el) => el.classList.remove('hc-active'));
     if (commentId) {
       const target = doc.querySelector(`.hc-highlight[data-comment-id="${commentId}"], .hc-nearest[data-comment-id="${commentId}"], .hc-image-region[data-comment-id="${commentId}"]`);

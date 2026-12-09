@@ -178,7 +178,7 @@ async function loadTree() {
         ? 'This folder is empty or no longer exists.'
         : folder
           ? 'No documents in this folder.'
-          : 'No .html, .md, .json, .jsonl, .pdf, or image files found in this directory.';
+          : 'No .html, .md, .json, .jsonl, .pdf, image, or video files found in this directory.';
       container.appendChild(empty);
       return;
     }
@@ -371,7 +371,7 @@ function renderNode(node, depth) {
       : node.commentCount > 0
         ? `<span class="badge badge-resolved" title="${node.commentCount} comment(s), all resolved">${node.commentCount}</span>`
         : '';
-    const icon = { html: '📄', markdown: '📝', json: '🔢', pdf: '📕', image: '🖼️' }[node.kind] || '📄';
+    const icon = { html: '📄', markdown: '📝', json: '🔢', pdf: '📕', image: '🖼️', video: '🎬' }[node.kind] || '📄';
     if (node.archived) a.classList.add('archived');
     // The server only returns docs this viewer can read; the lock just marks
     // ones that are restricted (private to you, or shared with a list).
