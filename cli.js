@@ -429,8 +429,12 @@ async function main() {
   }
 
   if (command === 'publish') {
-    const dirArg = args.find((a) => !a.startsWith('--') && fs.existsSync(a) && fs.statSync(a).isDirectory());
-    if (dirArg) {
+    // The positional argument, skipping option values such as `--to docs`.
+    const rest = [...args];
+    takeOption(rest, '--to', null);
+    while (takeOption(rest, '--move', null));
+    const dirArg = rest.find((a) => !a.startsWith('--'));
+    if (dirArg && fs.existsSync(dirArg) && fs.statSync(dirArg).isDirectory()) {
       args.splice(args.indexOf(dirArg), 1);
       return publishSite(server, dirArg, args);
     }
@@ -463,8 +467,18 @@ async function main() {
     const site = version ? null : await siteInfo(server, doc);
     if (site) {
       fs.mkdirSync(out, { recursive: true });
+      const root = path.resolve(out);
       for (const p of Object.keys(site.files)) {
-        const dest = path.join(out, p);
+        // Paths come from the server: never write outside --out.
+        const dest = path.resolve(root, p);
+        const safe = !p.includes('\\') && path.posix.normalize(p) === p
+          && !p.split('/').some((seg) => !seg || seg === '..' || seg.startsWith('.'))
+          && dest.startsWith(root + path.sep);
+        if (!safe) {
+          const error = new Error(`the server listed an unsafe file path in the site: ${JSON.stringify(p)}; nothing more was written`);
+          error.code = 'UNSAFE_SITE_PATH';
+          throw error;
+        }
         fs.mkdirSync(path.dirname(dest), { recursive: true });
         fs.writeFileSync(dest, await request(server, `/raw/${encodePath(`${site.path}/${p}`)}`, { raw: true }));
       }

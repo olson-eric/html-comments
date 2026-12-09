@@ -277,7 +277,9 @@ Documents restricted via sharing return 404 on every route (tree, file, comments
 On a page with scripts, the server can't see text the scripts write, so
 republishing never marks those comments **text changed**. The viewer, which
 runs the page, reports which comments it found with
-`POST /api/file/anchor-status?path=…` (`{ modifiedAt, stale, live }`).
+`POST /api/file/anchor-status?path=…` (`{ modifiedAt, stale, live }`). The
+report needs uploads enabled and the right to change the page, so on an
+owner-only page only the owner's viewer updates it.
 
 ### Comments
 
@@ -619,6 +621,8 @@ The proxy **must strip inbound copies** of the identity header before setting it
 Evaluating html-comments for a locked-down environment? Start with the one-page [security review guide](docs/SECURITY-REVIEW.md).
 
 Pages render inside an `<iframe sandbox="allow-same-origin allow-scripts allow-popups allow-forms">`. Scripts in the rendered HTML can run; only host pages you trust. Markdown is rendered with HTML escaped and link/image URLs restricted to http(s)/mailto/relative. There is no authentication — put it behind your dev-server's auth (basic auth, Tailscale, etc.) if you want to share with coworkers over the public internet.
+
+Multi-file sites widen what reaches the browser: a site can hold any file type, including scripts, SVG, and XHTML, and `/raw/` serves them from the app's origin. Treat publishing a site like serving HTML: allow it only for people you trust. `/raw/` refuses service-worker script requests, so a site's script can't install a worker that outlives its page. On a deployment where everyone can change unrestricted documents, everyone can also republish or delete an unrestricted site; use owner-only mode or sharing to stop that. A site's total size is capped by `SITE_MAX_BYTES` (default 200 MB), and file contents uploaded for a publish that never happens are capped by `PENDING_BLOBS_MAX_BYTES` (default the same) and removed after an hour.
 
 Per-document sharing is an access-control layer *on top of* the deployment's auth, not a replacement for it: it's only as trustworthy as the identity header your proxy sets, and it does nothing on deployments where requests can reach the app without one.
 

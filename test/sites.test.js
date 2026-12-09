@@ -12,6 +12,10 @@ process.env.UPLOADS_ENABLED = '1';
 process.env.VERSIONS_KEEP = '2';
 process.env.TRUST_IDENTITY_HEADER = 'X-Test-User';
 process.env.DEFAULT_VISIBILITY = 'everyone';
+// Inside the served root, so tests can try to replace or move it.
+process.env.COMMENTS_DIR = path.join(ROOT, 'data', 'comments');
+process.env.SITE_MAX_BYTES = '4000';
+process.env.PENDING_BLOBS_MAX_BYTES = '6000';
 delete process.env.BASE_PATH;
 
 const { app } = require('../server.js');
@@ -207,6 +211,73 @@ test('sites', async (t) => {
     assert.strictEqual((await publish('private/app', site('z{}'), {}, mallory)).status, 404);
   });
 
+  await t.test('a deleted or moved restricted site keeps covering its folder', async () => {
+    const owner = { 'X-Test-User': 'eric@corp.com' };
+    const mallory = { 'X-Test-User': 'mallory@corp.com' };
+    await publish('vault', site('v{}'), {}, owner);
+    await json('/api/file/permissions?path=vault/about', { method: 'PUT', body: { visibility: 'private' }, headers: owner });
+    await json('/api/file/comments?path=vault/about', { method: 'POST', body: { anchor: { startIdx: 0, length: 5, quote: 'About' }, text: 'secret thread' }, headers: owner });
+    await json('/api/sites?path=vault', { method: 'DELETE', headers: owner });
+    const upload = await fetch(`${base}/api/upload/vault/about.html`, { method: 'PUT', body: '<p>About</p>', headers: mallory });
+    assert.strictEqual(upload.status, 404);
+    assert.strictEqual((await publish('vault/sub', site('m{}'), {}, mallory)).status, 404);
+    assert.strictEqual((await publish('vault', site('v{}'), {}, owner)).status, 200);
+    assert.strictEqual((await json('/api/file?path=vault/about', { headers: owner })).body.comments[0].text, 'secret thread');
+    // Moved away: the old folder stays claimed too.
+    assert.strictEqual((await json('/api/move', { method: 'POST', body: { from: 'vault', to: 'vault2' }, headers: owner })).status, 200);
+    const squat = await fetch(`${base}/api/upload/vault/about.html`, { method: 'PUT', body: '<p>x</p>', headers: mallory });
+    assert.strictEqual(squat.status, 404);
+  });
+
+  await t.test('a folder holding the comment store can be neither replaced nor moved', async () => {
+    assert.strictEqual((await publish('data', site('d{}'), { force: true })).status, 400);
+    assert.strictEqual((await json('/api/move', { method: 'POST', body: { from: 'data', to: 'data2' } })).status, 404);
+    assert.ok(fs.existsSync(path.join(ROOT, 'data', 'comments', 'sites.json')));
+  });
+
+  await t.test('force replaces documents but never hidden or other files', async () => {
+    fs.mkdirSync(path.join(ROOT, 'project', '.git'), { recursive: true });
+    fs.writeFileSync(path.join(ROOT, 'project', '.git', 'config'), '[core]');
+    fs.writeFileSync(path.join(ROOT, 'project', 'main.c'), 'int main;');
+    fs.writeFileSync(path.join(ROOT, 'project', 'README.md'), '# R');
+    const refused = await publish('project', site('p{}'), { force: true });
+    assert.strictEqual(refused.status, 409);
+    assert.strictEqual(refused.body.code, 'FOLDER_HAS_OTHER_FILES');
+    assert.deepEqual(refused.body.files.sort(), ['project/.git/config', 'project/main.c']);
+    assert.ok(fs.existsSync(path.join(ROOT, 'project', 'main.c')));
+  });
+
+  await t.test('the size cap counts a repeated file once per path', async () => {
+    const big = 'x'.repeat(1000);
+    const files = { 'index.html': '<p>hi</p>' };
+    for (let i = 0; i < 5; i++) files[`copy${i}.txt`] = big;
+    const res = await publish('big', files);
+    assert.strictEqual(res.status, 413);
+    assert.strictEqual(fs.existsSync(path.join(ROOT, 'big')), false);
+  });
+
+  await t.test('only someone who may change a page reports anchor status', async () => {
+    const owner = { 'X-Test-User': 'eric@corp.com' };
+    await publish('locked', { 'index.html': '<p>Text</p><script>1</script>' }, {}, owner);
+    await json('/api/file/permissions?path=locked/index', { method: 'PUT', body: { visibility: 'everyone', mutations: 'owner' }, headers: owner });
+    const c = await json('/api/file/comments?path=locked/index', { method: 'POST', body: { anchor: { startIdx: 0, length: 4, quote: 'Text' }, text: 'n' }, headers: owner });
+    const { modifiedAt } = (await json('/api/file?path=locked/index')).body;
+    const anon = await json('/api/file/anchor-status?path=locked/index', { method: 'POST', body: { modifiedAt, stale: [c.body.id] } });
+    assert.strictEqual(anon.status, 403);
+    const own = await json('/api/file/anchor-status?path=locked/index', { method: 'POST', body: { modifiedAt, stale: [c.body.id] }, headers: owner });
+    assert.strictEqual(own.status, 200);
+  });
+
+  await t.test("checking for content doesn't reveal a private site's files", async () => {
+    const owner = { 'X-Test-User': 'eric@corp.com' };
+    const secret = 'top secret css';
+    await publish('hidden', { 'index.html': '<p>h</p>', 'a.css': secret }, {}, owner);
+    await json('/api/file/permissions?path=hidden/index', { method: 'PUT', body: { visibility: 'private' }, headers: owner });
+    const check = (headers) => json('/api/blobs/missing', { method: 'POST', body: { hashes: [sha(secret)] }, headers });
+    assert.deepEqual((await check({})).body.missing, [sha(secret)]);
+    assert.deepEqual((await check(owner)).body.missing, []);
+  });
+
   await t.test('moving a site folder moves its record, and deleting it keeps comments', async () => {
     await json('/api/file/comments?path=docs/app/about', {
       method: 'POST',
@@ -222,5 +293,13 @@ test('sites', async (t) => {
     assert.strictEqual(fs.existsSync(path.join(ROOT, 'apps', 'main')), false);
     await publish('apps/main', site('h1{}'));
     assert.strictEqual((await json('/api/file?path=apps/main/about')).body.comments[0].text, 'Say more');
+  });
+
+  await t.test('unpublished uploads have a quota', async () => {
+    const put = (text) => fetch(`${base}/api/blobs/${sha(text)}`, { method: 'PUT', body: text });
+    assert.strictEqual((await put('a'.repeat(2500))).status, 200);
+    const over = await put('b'.repeat(3600));
+    assert.strictEqual(over.status, 507);
+    assert.strictEqual((await over.json()).code, 'BLOB_QUOTA');
   });
 });
