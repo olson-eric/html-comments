@@ -321,8 +321,9 @@ test('the comment store (incl. permissions.json) is unreachable over HTTP', asyn
 test('a non-hidden COMMENTS_DIR inside the root is still unreachable over HTTP', async (t) => {
   const ROOT2 = fs.mkdtempSync(path.join(os.tmpdir(), 'hc-permdir-test-'));
   fs.writeFileSync(path.join(ROOT2, 'doc.md'), '# Doc\n');
-  const STORE = path.join(ROOT2, 'comment-data');
-  fs.mkdirSync(STORE);
+  // Nested one level down, so an ordinary-looking folder ("data") holds it.
+  const STORE = path.join(ROOT2, 'data', 'comment-data');
+  fs.mkdirSync(STORE, { recursive: true });
   fs.writeFileSync(path.join(STORE, 'permissions.json'), JSON.stringify({ files: { 'doc.md': { owner: 'ceo@corp.com', visibility: 'private' } } }));
   // Bait: a supported file kind inside the store must not resolve either.
   fs.writeFileSync(path.join(STORE, 'bait.html'), '<html>secret</html>');
@@ -359,19 +360,38 @@ test('a non-hidden COMMENTS_DIR inside the root is still unreachable over HTTP',
   assert.strictEqual((await fetch(`${base}/api/file?path=doc`, { headers: { 'X-Test-User': 'ceo@corp.com' } })).status, 200);
 
   // …but the store itself can't be read, written into, listed, or moved.
-  assert.strictEqual((await fetch(`${base}/raw/comment-data/permissions.json`)).status, 404);
-  assert.strictEqual((await fetch(`${base}/raw/comment-data/bait.html`)).status, 404);
-  assert.strictEqual((await fetch(`${base}/api/file?path=comment-data/bait`, { headers: { 'X-Test-User': 'ceo@corp.com' } })).status, 404);
-  const put = await fetch(`${base}/api/upload/comment-data/evil.html`, { method: 'PUT', body: 'x', headers: { 'X-Test-User': 'ceo@corp.com' } });
+  assert.strictEqual((await fetch(`${base}/raw/data/comment-data/permissions.json`)).status, 404);
+  assert.strictEqual((await fetch(`${base}/raw/data/comment-data/bait.html`)).status, 404);
+  assert.strictEqual((await fetch(`${base}/api/file?path=data/comment-data/bait`, { headers: { 'X-Test-User': 'ceo@corp.com' } })).status, 404);
+  const put = await fetch(`${base}/api/upload/data/comment-data/evil.html`, { method: 'PUT', body: 'x', headers: { 'X-Test-User': 'ceo@corp.com' } });
   assert.strictEqual(put.status, 400);
   const move = await fetch(`${base}/api/move`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'X-Test-User': 'ceo@corp.com' },
-    body: JSON.stringify({ from: 'comment-data', to: 'stolen' }),
+    body: JSON.stringify({ from: 'data/comment-data', to: 'stolen' }),
   });
   assert.strictEqual(move.status, 404);
   const tree = await (await fetch(`${base}/api/tree`, { headers: { 'X-Test-User': 'ceo@corp.com' } })).json();
-  assert.strictEqual(tree.children.find((c) => c.name === 'comment-data'), undefined);
+  assert.strictEqual(JSON.stringify(tree).includes('comment-data'), false);
+
+  // Moving a folder that contains the store, or onto a path above it, would
+  // carry the store away (dropping every permission), so both are refused.
+  const moveParent = await fetch(`${base}/api/move`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ from: 'data', to: 'data2' }),
+  });
+  assert.strictEqual(moveParent.status, 404);
+  fs.mkdirSync(path.join(ROOT2, 'other'));
+  fs.writeFileSync(path.join(ROOT2, 'other', 'x.md'), '# X\n');
+  const moveOnto = await fetch(`${base}/api/move`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ from: 'other', to: 'data' }),
+  });
+  assert.strictEqual(moveOnto.status, 400);
+  assert.ok(fs.existsSync(path.join(STORE, 'permissions.json')));
+  assert.strictEqual((await fetch(`${base}/api/file?path=doc`)).status, 404);
 });
 
 after(() => {
