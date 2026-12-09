@@ -22,6 +22,7 @@ fs.writeFileSync(path.join(ROOT, 'notes.md'), '# Notes\n\nsome notes\n');
 fs.writeFileSync(path.join(ROOT, 'data.json'), '{"message":"<select this>"}\n');
 fs.writeFileSync(path.join(ROOT, 'events.jsonl'), '{"id":1}\n{"id":2}\n');
 fs.writeFileSync(path.join(ROOT, 'review.pdf'), '%PDF-1.4\n%%EOF\n');
+fs.writeFileSync(path.join(ROOT, 'shots', 'demo.webm'), Buffer.from('1a45dfa3' + '00'.repeat(60), 'hex'));
 // 1x1 transparent PNG
 fs.writeFileSync(
   path.join(ROOT, 'shots', 'screen.png'),
@@ -279,6 +280,41 @@ test('HTTP routes', async (t) => {
     const meta = await (await fetch(`${base}/api/file?path=events`)).json();
     assert.strictEqual(meta.kind, 'json');
     assert.strictEqual(meta.path, 'events');
+  });
+
+  await t.test('videos are a doc kind streamed from raw in byte ranges', async () => {
+    const meta = await (await fetch(`${base}/api/file?path=shots/demo`)).json();
+    assert.strictEqual(meta.kind, 'video');
+    assert.strictEqual(meta.file, 'shots/demo.webm');
+    assert.strictEqual((await fetch(`${base}/api/file/html?path=shots/demo`)).status, 400);
+
+    const head = await fetch(`${base}/raw/shots/demo.webm`, { headers: { Range: 'bytes=0-3' } });
+    assert.strictEqual(head.status, 206);
+    assert.match(head.headers.get('content-type'), /^video\/webm/);
+    assert.strictEqual(head.headers.get('content-range'), 'bytes 0-3/64');
+    assert.deepStrictEqual([...new Uint8Array(await head.arrayBuffer())], [0x1a, 0x45, 0xdf, 0xa3]);
+
+    const created = await fetch(`${base}/api/file/comments?path=shots/demo`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ anchor: { x: 0, y: 0, w: 1, h: 1, imageWidth: 1280, imageHeight: 720 }, text: 'too fast', author: 'r' }),
+    });
+    assert.strictEqual(created.status, 200);
+    assert.deepStrictEqual((await created.json()).anchor, { type: 'region', x: 0, y: 0, w: 1, h: 1, imageWidth: 1280, imageHeight: 720 });
+
+    const timed = await fetch(`${base}/api/file/comments?path=shots/demo`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ anchor: { x: 0, y: 0, w: 1, h: 1, time: 12.3456 }, text: 'label overlaps here', author: 'r' }),
+    });
+    assert.strictEqual((await timed.json()).anchor.time, 12.346);
+    // A time means nothing on a still image, so it is not stored there.
+    const still = await fetch(`${base}/api/file/comments?path=shots/screen`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ anchor: { x: 0, y: 0, w: 1, h: 1, time: 5 }, text: 'x', author: 'r' }),
+    });
+    assert.strictEqual('time' in (await still.json()).anchor, false);
   });
 
   await t.test('PDFs are served raw and PDF.js assets are available locally', async () => {

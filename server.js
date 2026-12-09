@@ -8,13 +8,13 @@ const { resolveAnchor } = require('./public/anchor-resolver.js');
 
 const argv = process.argv.slice(2);
 if (argv.includes('--help') || argv.includes('-h')) {
-  console.log(`html-comments — render HTML, markdown, JSON, PDFs, and images with inline comments
+  console.log(`html-comments — render HTML, markdown, JSON, PDFs, images, and videos with inline comments
 
 Usage:
   html-comments [<html-dir>]
 
 Options:
-  <html-dir>            Directory of .html/.md/.json/.jsonl/.pdf/image files to serve (default: ./html)
+  <html-dir>            Directory of .html/.md/.json/.jsonl/.pdf/image/video files to serve (default: ./html)
 
 Environment:
   HTML_DIR              Same as positional arg
@@ -23,6 +23,7 @@ Environment:
   UPLOADS_ENABLED       Set to 1 to enable the upload/delete API (default: off, read-only)
   UPLOAD_MAX_BYTES      Max upload size in bytes (default: 20971520 = 20MB)
   VERSIONS_KEEP         Previous versions kept per file when an upload replaces it (default: 20)
+  VIDEO_VERSIONS_KEEP   Previous versions kept per video file, which are large (default: 3)
   NO_CACHE_PATHS        Comma-separated file paths, relative to <html-dir>, that /raw/
                         serves with no-store headers, e.g. index.html (default: none)
   TRUST_IDENTITY_HEADER Header carrying a verified identity from your auth proxy,
@@ -63,6 +64,10 @@ const UPLOAD_MAX_BYTES = (() => {
 const VERSIONS_KEEP = (() => {
   const n = parseInt(process.env.VERSIONS_KEEP, 10);
   return Number.isFinite(n) && n >= 0 ? n : 20;
+})();
+const VIDEO_VERSIONS_KEEP = (() => {
+  const n = parseInt(process.env.VIDEO_VERSIONS_KEEP, 10);
+  return Number.isFinite(n) && n >= 0 ? n : 3;
 })();
 
 // Files /raw/ serves with no-store, for generated pages a browser must never
@@ -277,10 +282,11 @@ const KIND_PATTERNS = [
   ['json', /\.(json|jsonl)$/i],
   ['pdf', /\.pdf$/i],
   ['image', /\.(png|jpe?g|gif|webp|svg|avif|bmp)$/i],
+  ['video', /\.(mp4|webm)$/i],
 ];
 
 // Priority order for resolving an extension-free doc path to a file.
-const EXTENSIONS = ['.html', '.htm', '.md', '.markdown', '.json', '.jsonl', '.pdf', '.png', '.jpg', '.jpeg', '.gif', '.webp', '.svg', '.avif', '.bmp'];
+const EXTENSIONS = ['.html', '.htm', '.md', '.markdown', '.json', '.jsonl', '.pdf', '.png', '.jpg', '.jpeg', '.gif', '.webp', '.svg', '.avif', '.bmp', '.mp4', '.webm'];
 
 function fileKind(name) {
   for (const [kind, re] of KIND_PATTERNS) {
@@ -582,6 +588,20 @@ function renderedTextForFile(f) {
 }
 
 function reanchorComments(f) {
+  // A replaced video may be a new cut, so a timestamped comment's moment may
+  // now show something else. Flag those; whole-video comments still apply.
+  if (f.kind === 'video') {
+    const data = readComments(f.rel);
+    const now = new Date().toISOString();
+    let orphaned = 0;
+    for (const comment of data.comments) {
+      if (comment.deletedAt || typeof comment.anchor?.time !== 'number') continue;
+      orphaned++;
+      if (!comment.anchor.stale) Object.assign(comment.anchor, { stale: true, staleSince: now });
+    }
+    if (orphaned) writeComments(f.rel, data);
+    return { rewritten: 0, orphaned, fuzzy: 0 };
+  }
   const fullText = renderedTextForFile(f);
   if (fullText === null) return { rewritten: 0, orphaned: 0, fuzzy: 0 };
   const data = readComments(f.rel);
@@ -1326,7 +1346,7 @@ router.get('/api/file/html', (req, res) => {
   const f = resolveFile(req.query.path);
   if (!f) return res.status(404).send('not found');
   if (!canRead(req, f.rel)) return res.status(404).send('not found');
-  if (['image', 'pdf'].includes(f.kind)) {
+  if (['image', 'pdf', 'video'].includes(f.kind)) {
     return res.status(400).json({ error: 'not renderable as html; fetch via /raw/' });
   }
   if (f.kind === 'markdown') {
@@ -1369,6 +1389,8 @@ function normalizeAnchor(anchor, fileKind) {
     if (typeof anchor.imageSrc === 'string') region.imageSrc = anchor.imageSrc;
     if (Number.isInteger(anchor.imageIndex) && anchor.imageIndex >= 0) region.imageIndex = anchor.imageIndex;
     if (Number.isInteger(anchor.imageOccurrence) && anchor.imageOccurrence >= 0) region.imageOccurrence = anchor.imageOccurrence;
+    // Seconds into a video: a comment on the frame shown at that moment.
+    if (fileKind === 'video' && Number.isFinite(anchor.time) && anchor.time >= 0) region.time = Math.round(anchor.time * 1000) / 1000;
     return region;
   }
   if (fileKind === 'pdf') return null;
@@ -1643,7 +1665,7 @@ router.put(
     const target = resolveUploadTarget(rel);
     if (!target) {
       return res.status(400).json({
-        error: 'invalid upload path: must stay inside the served root, contain no hidden segments, and end in a supported extension (.html/.htm/.md/.markdown/.json/.jsonl/.pdf or an image type)',
+        error: 'invalid upload path: must stay inside the served root, contain no hidden segments, and end in a supported extension (.html/.htm/.md/.markdown/.json/.jsonl/.pdf, an image type, .mp4, or .webm)',
       });
     }
     // The permissions entry outlives the file (like its comment store), so a
@@ -1706,8 +1728,10 @@ function publishFile(req, res, target, body, source) {
   const updated = fs.existsSync(target.abs);
   const author = uploadAuthor(req);
   const index = readVersionIndex(target.rel);
+  // Each version is a full copy, so videos keep far fewer.
+  const keep = fileKind(target.rel) === 'video' ? VIDEO_VERSIONS_KEEP : VERSIONS_KEEP;
   let version = null;
-  if (updated && VERSIONS_KEEP) {
+  if (updated && keep) {
     try {
       const stat = fs.statSync(target.abs);
       const modifiedAt = stat.mtime.toISOString();
@@ -1741,7 +1765,7 @@ function publishFile(req, res, target, body, source) {
   const modifiedAt = fs.statSync(target.abs).mtime.toISOString();
   if (version) index.versions.push(version);
   // Oldest first; trimmed only after the new content is safely written.
-  for (const old of index.versions.splice(0, Math.max(0, index.versions.length - VERSIONS_KEEP))) {
+  for (const old of index.versions.splice(0, Math.max(0, index.versions.length - keep))) {
     fs.rmSync(path.join(versionsDir(target.rel), old.file), { force: true });
   }
   index.lastWrite = { at: new Date().toISOString(), modifiedAt, source, author };

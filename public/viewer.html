@@ -116,6 +116,13 @@
             <div id="image-overlay" class="image-overlay"></div>
           </div>
         </div>
+        <div id="video-stage" class="video-stage" hidden>
+          <video id="page-video" controls preload="metadata" playsinline></video>
+          <div class="video-actions">
+            <button id="comment-at-time" type="button">⏱ Comment at 0:00</button>
+            <button id="comment-on-video" type="button" class="secondary">💬 Comment on whole video</button>
+          </div>
+        </div>
         <div id="pdf-stage" class="pdf-stage" aria-label="PDF document" hidden>
           <div id="pdf-loading" class="pdf-loading">Loading PDF…</div>
           <div id="pdf-pages" class="pdf-pages"></div>

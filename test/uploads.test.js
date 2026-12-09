@@ -13,6 +13,7 @@ process.env.HTML_DIR = ROOT;
 process.env.UPLOADS_ENABLED = '1';
 process.env.UPLOAD_MAX_BYTES = '1000';
 process.env.VERSIONS_KEEP = '2';
+process.env.VIDEO_VERSIONS_KEEP = '1';
 process.env.TRUST_IDENTITY_HEADER = 'X-Test-User';
 // Signed-in uploads default to private; this file tests the upload flows
 // themselves, so pin the open default (permissions.test.js covers sharing).
@@ -329,6 +330,45 @@ test('upload API', async (t) => {
     const hash = require('crypto').createHash('sha1').update('docs/history.md').digest('hex');
     const stored = fs.readdirSync(path.join(ROOT, '.html-comments', 'versions', hash));
     assert.strictEqual(stored.filter((f) => f !== 'index.json').length, 2);
+  });
+
+  await t.test('videos keep VIDEO_VERSIONS_KEEP versions instead of VERSIONS_KEEP', async () => {
+    for (const n of [1, 2, 3]) {
+      const res = await fetch(`${base}/api/upload/docs/clip.webm`, { method: 'PUT', body: `video ${n}` });
+      assert.strictEqual(res.status, 200);
+    }
+    const list = await (await fetch(`${base}/api/file/versions?path=docs/clip`)).json();
+    const bodies = await Promise.all(list.versions.map(async (v) =>
+      (await fetch(`${base}/api/file/versions/${v.id}/raw?path=docs/clip`)).text()));
+    assert.deepStrictEqual(bodies, ['video 2']);
+  });
+
+  await t.test('replacing a video flags timestamped comments until re-timed', async () => {
+    await fetch(`${base}/api/upload/docs/cut.mp4`, { method: 'PUT', body: 'cut 1' });
+    const post = (anchor) => fetch(`${base}/api/file/comments?path=docs/cut`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ anchor, text: 'note', author: 'r' }),
+    }).then((r) => r.json());
+    const whole = await post({ x: 0, y: 0, w: 1, h: 1 });
+    const timed = await post({ x: 0, y: 0, w: 1, h: 1, time: 7.4 });
+    const anchors = async () => Object.fromEntries((await (await fetch(`${base}/api/file/comments?path=docs/cut`)).json())
+      .comments.map((c) => [c.id, c.anchor]));
+
+    await fetch(`${base}/api/upload/docs/cut.mp4`, { method: 'PUT', body: 'cut 2' });
+    let after = await anchors();
+    assert.strictEqual(after[whole.id].stale, undefined);
+    assert.strictEqual(after[timed.id].stale, true);
+    assert.strictEqual(after[timed.id].time, 7.4);
+
+    await fetch(`${base}/api/file/comments/${timed.id}?path=docs/cut`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ anchor: { x: 0, y: 0, w: 1, h: 1, time: 9 } }),
+    });
+    after = await anchors();
+    assert.strictEqual(after[timed.id].stale, undefined);
+    assert.strictEqual(after[timed.id].time, 9);
   });
 
   await t.test('an unwritable folder returns a JSON error naming the path', async () => {

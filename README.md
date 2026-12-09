@@ -2,7 +2,7 @@
 
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/olson-eric/html-comments/badge)](https://scorecard.dev/viewer/?uri=github.com/olson-eric/html-comments)
 
-Point this service at a directory of `.html`, `.md`, `.json`, `.jsonl`, PDF, and image files and get a browser for them with Google-Docs-style inline commenting. Reviewers leave comments by selecting text or drawing a box on an image or PDF page; an agent reads/replies/resolves comments through a JSON API.
+Point this service at a directory of `.html`, `.md`, `.json`, `.jsonl`, PDF, image, and video files and get a browser for them with Google-Docs-style inline commenting. Reviewers leave comments by selecting text or drawing a box on an image or PDF page; an agent reads/replies/resolves comments through a JSON API.
 
 Built for reviewing artifacts produced by coding agents — design docs, feature mockups, workflow diagrams, UI screenshots, etc.
 
@@ -15,6 +15,7 @@ Supported file kinds:
 - **JSON and JSONL** (`.json`, `.jsonl`) — shown as escaped, monospaced source text. Select any text to anchor a comment to its exact source range.
 - **PDF** (`.pdf`) — rendered page by page; comments are anchored to rectangular regions you draw on a specific page.
 - **Images** (`.png`, `.jpg`, `.jpeg`, `.gif`, `.webp`, `.svg`, `.avif`, `.bmp`) — shown full-size; comments are anchored to rectangular regions you draw by dragging on the image.
+- **Videos** (`.mp4`, `.webm`) — played in the browser's own video player, streamed from the server on demand. Pause where you want to comment and click **Comment at 0:07** to tie a comment to that moment, or **Comment on whole video**. Clicking a timestamped comment jumps the video back to its moment.
 - **Images inside HTML** — drag a rectangular region directly on any inline `<img>` to comment on that part of the image.
 
 ## Quick start
@@ -68,7 +69,7 @@ To host the app under a URL prefix (e.g. behind a shared cloud gateway or an S3-
 
 ## Publishing from the browser
 
-With `UPLOADS_ENABLED=1`, the file browser grows an **Upload** button: pick or drag in `.html`/`.md`/`.json`/`.jsonl`/`.pdf`/image files (multi-select works), choose a destination folder, optionally edit each filename, and they're published instantly — made an artifact in Claude and want comments on it? Download it and upload it here, then share the link. Uploading to an existing name updates that page in place: the link and every comment thread stay put, so this is also how you ship a revision. The UI confirms before replacing files.
+With `UPLOADS_ENABLED=1`, the file browser grows an **Upload** button: pick or drag in `.html`/`.md`/`.json`/`.jsonl`/`.pdf`/image/`.mp4`/`.webm` files (multi-select works), choose a destination folder, optionally edit each filename, and they're published instantly — made an artifact in Claude and want comments on it? Download it and upload it here, then share the link. Uploading to an existing name updates that page in place: the link and every comment thread stay put, so this is also how you ship a revision. The UI confirms before replacing files.
 
 **New markdown** opens a blank editor with a live preview (`/new`, prefilled with the folder you were viewing). Pick a path, write, and **Create** (or <kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>S</kbd>) publishes it and opens it in the viewer; it never overwrites an existing document.
 
@@ -132,6 +133,12 @@ When a document is republished, the server re-anchors each thread against the ne
 `x`/`y` are the top-left corner and `w`/`h` the size, all in `0..1` of the image dimensions — so regions stay attached when the image is displayed at any scale, and survive re-exports of the same screenshot at a different resolution. `imageWidth`/`imageHeight` record the image's pixel size at comment time, so an agent can convert to pixel coordinates (`px = x * imageWidth`) and detect when the underlying image's aspect ratio has changed.
 
 For an image inline in HTML, the anchor also includes `imageSrc`, `imageIndex`, and `imageOccurrence`, which let the viewer find the same `<img>` when the artifact is reopened or surrounding markup changes.
+
+**Video** comments are stored as a region spanning the full frame, so agents read them like any other region comment. A comment on a moment also has `time`, in seconds from the start; a comment on the whole video has none. Uploading a replacement video marks every timestamped comment `stale: true` with `staleSince`, since a new cut may show something else at that moment; the viewer shows a **video changed** badge and a **Set to current time** button that re-attaches the comment to wherever the video is paused (the old anchor moves to `previousAnchors`). A file replaced directly on disk, not through upload, isn't flagged.
+
+```json
+{ "type": "region", "x": 0, "y": 0, "w": 1, "h": 1, "imageWidth": 1280, "imageHeight": 720, "time": 7.4 }
+```
 
 **PDF** comments use the same normalized rectangular coordinates and also store `pageNumber`, `pageWidth`, and `pageHeight`. The page number identifies the rendered page, while the dimensions record its original PDF point size for agents that need to convert the region to page coordinates.
 
@@ -311,7 +318,7 @@ Off by default. Set `UPLOADS_ENABLED=1` to allow publishing and deleting files o
 | --- | --- | --- |
 | `PUT` | `/api/upload/<path>` | Write the raw request body to `<path>` (a real filename with extension, e.g. `docs/spec.html`). Parent directories are created. Overwriting is the update flow — the doc path, shared links, and comment threads all stay put. Send `X-Document-Modified-At` with the `modifiedAt` value from `/api/file` for conflict-safe edits; a newer file returns `409` with `{ error, path, file, modifiedAt, lastWrite, rawUrl }`. `X-Upload-Source: editor\|cli` labels the write (default `upload`), and `X-Upload-Author` (URI-encoded) names the writer when no verified identity is present. A `cli` upload without `X-Document-Modified-At` is refused if the last write was an in-viewer edit, unless it sends `X-Upload-Force: 1`. The file being replaced is kept as a previous version. Responds `{ path, file, bytes, updated, visibility, modifiedAt, source, previousVersion }` — an identified first upload of a path claims ownership at `DEFAULT_VISIBILITY`, so check `visibility` to know whether the page needs sharing before its link works for others. |
 | `DELETE` | `/api/upload/<path>` | Delete a file (doc path or real filename). The comment store is kept, so re-uploading the same path restores its threads. |
-| `GET` | `/api/file/versions?path=...` | Previous versions, newest first: `{ path, file, modifiedAt, lastWrite, versions: [{ id, modifiedAt, bytes, source, author, replacedAt, replacedBy }] }`. Up to `VERSIONS_KEEP` (default 20) are kept per file under `<comments-dir>/versions/`. |
+| `GET` | `/api/file/versions?path=...` | Previous versions, newest first: `{ path, file, modifiedAt, lastWrite, versions: [{ id, modifiedAt, bytes, source, author, replacedAt, replacedBy }] }`. Up to `VERSIONS_KEEP` (default 20; `VIDEO_VERSIONS_KEEP`, default 3, for videos) are kept per file under `<comments-dir>/versions/`. |
 | `GET` | `/api/file/versions/<id>/raw?path=...` | The content of one previous version. |
 | `POST` | `/api/file/versions/<id>/restore?path=...` | Make a previous version live again (source `restore`). The content it replaces is kept as a version too. |
 
@@ -375,8 +382,9 @@ curl -s "http://localhost:4747/api/updates?since=$SINCE" \
 - `PORT` (default `4747`)
 - `HOST` (default `0.0.0.0`)
 - `UPLOADS_ENABLED` (default off) — enable the file upload/delete API (and the Upload button in the UI). When off, the served directory is never written to.
-- `UPLOAD_MAX_BYTES` (default `20971520`, 20 MB) — per-file upload size cap.
+- `UPLOAD_MAX_BYTES` (default `20971520`, 20 MB) — per-file upload size cap. The server holds each upload in memory until it is written, and every replaced version is kept as a full copy (see `VERSIONS_KEEP` and `VIDEO_VERSIONS_KEEP`), so raise it with that in mind if you upload videos. Files placed in the served directory directly have no size cap: videos stream from `/raw/` in byte ranges, and the viewer loads only a few seconds of a video until someone plays it.
 - `VERSIONS_KEEP` (default `20`) — previous versions kept per file when an upload replaces it; `0` keeps none.
+- `VIDEO_VERSIONS_KEEP` (default `3`) — the same for `.mp4` and `.webm` files, which are large, so they keep fewer.
 - `NO_CACHE_PATHS` (default none) — comma-separated file paths relative to the served directory, e.g. `index.html,reports/latest.html`, that `/raw/` serves with `Cache-Control: no-store` (plus `Pragma: no-cache` and `Expires: 0`), for generated pages a browser must refetch on every load. Other files keep the default `Cache-Control: public, max-age=0`, which revalidates against the file's ETag.
 - `DEFAULT_VISIBILITY` (default `private`) — what a signed-in user's first upload of a path defaults to: `private` (only the uploader until they share it) or `everyone`. Only meaningful alongside `TRUST_IDENTITY_HEADER`; anonymous uploads have no owner and are always visible to everyone.
 - `TRUST_IDENTITY_HEADER` (default unset) — name of a request header carrying a verified identity, e.g. `X-Forwarded-Email` from an authenticating reverse proxy. When set, the header value stamps authorship on comments, replies, and uploads (overriding any client-supplied name — the UI shows the signed-in name and locks the field), appears in audit logs, `/api/root` reports it (with a derived home-folder suggestion, e.g. `eric.olson@corp.com` → `eric_olson`), and it is the identity that per-document [sharing](#sharing) is evaluated against. **Only set this when an auth proxy in front of the app strips inbound copies of the header** — otherwise any client can spoof it. Leave unset (the default) and authorship stays client-supplied exactly as before.
@@ -560,4 +568,4 @@ Pages render inside an `<iframe sandbox="allow-same-origin allow-scripts allow-p
 
 Per-document sharing is an access-control layer *on top of* the deployment's auth, not a replacement for it: it's only as trustworthy as the identity header your proxy sets, and it does nothing on deployments where requests can reach the app without one.
 
-Paths are validated to stay within the configured root. The file API serves `.html`/`.htm`, markdown, JSON/JSONL, PDF, and image files; sibling assets (images, CSS, etc.) referenced by relative URLs are served from `/raw/<path>` under the same root, with the same traversal protection. The comment store (comment JSON, `permissions.json`, the event log) is never reachable over HTTP — every path resolver refuses anything inside `COMMENTS_DIR` by location, wherever it's configured to live, so sharing state can only be read or changed through the permissions API and its identity/ownership checks. Direct access to the store requires filesystem access to the pod or its comments volume, which the deployment should treat as operator-only.
+Paths are validated to stay within the configured root. The file API serves `.html`/`.htm`, markdown, JSON/JSONL, PDF, image, and video files; sibling assets (images, CSS, etc.) referenced by relative URLs are served from `/raw/<path>` under the same root, with the same traversal protection. The comment store (comment JSON, `permissions.json`, the event log) is never reachable over HTTP — every path resolver refuses anything inside `COMMENTS_DIR` by location, wherever it's configured to live, so sharing state can only be read or changed through the permissions API and its identity/ownership checks. Direct access to the store requires filesystem access to the pod or its comments volume, which the deployment should treat as operator-only.
