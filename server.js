@@ -783,9 +783,19 @@ function canRead(req, rel) {
 const ownerOnly = (p) => !!p && p.mutations === 'owner';
 
 function canMutateRel(rel, identity, perms = readPerms()) {
-  const p = perms[permKey(rel)];
+  return entryMutable(perms[permKey(rel)], identity);
+}
+
+function entryMutable(p, identity) {
   if (!p || (p.visibility === 'everyone' && !ownerOnly(p))) return true;
   return !!identity && normIdentity(p.owner) === normIdentity(identity);
+}
+
+// Whether writing a folder at rel (a site publish or a folder move's
+// destination) would take over an entry someone else owns: a file or site
+// there now, or one deleted with its comments and permissions kept.
+function folderClaimed(rel, identity, perms = readPerms()) {
+  return Object.keys(perms).some((key) => (key === `${rel}/` || key.startsWith(`${rel}/`)) && !entryMutable(perms[key], identity));
 }
 
 // In owner-only mode, a comment's text, deletion, and restoration belong to its
@@ -2148,6 +2158,9 @@ router.post('/api/move', requireUploads, (req, res) => {
   const sites = readSites();
   if (siteOf(src.rel, sites) && !sites[src.rel]) return refuseSiteFile(res, src.rel);
   if (refuseSiteFile(res, dst.rel)) return;
+  if (folderClaimed(dst.rel, identityFor(req), perms)) {
+    return res.status(403).json({ error: 'destination holds restricted files, present or deleted, only their owner can replace' });
+  }
   const oldDocs = new Map(listSupportedFiles(src.abs, src.rel).map((rel) => [rel, docPathFor(rel)]));
   // A folder move relocates every descendant, so it needs mutate rights on
   // all of them — one restricted doc owned by someone else blocks the move.
@@ -2447,13 +2460,12 @@ router.post('/api/sites/publish', requireUploads, (req, res) => {
   const other = Object.keys(sites).find((s) => s !== dir.rel && (s.startsWith(dir.rel + '/') || dir.rel.startsWith(s + '/')));
   if (other) return res.status(400).json({ error: `${dir.rel} would overlap the site ${other}; sites can't nest` });
   if (!requireMutable(req, res, `${dir.rel}/`)) return;
+  if (folderClaimed(dir.rel, identityFor(req))) {
+    return res.status(403).json({ error: 'folder contains restricted files, present or deleted, only their owner can replace' });
+  }
   if (!record && fs.existsSync(dir.abs)) {
     if (!fs.statSync(dir.abs).isDirectory()) return res.status(400).json({ error: `${dir.rel} is a file` });
     const existing = listSupportedFiles(dir.abs, dir.rel);
-    const identity = identityFor(req);
-    if (existing.some((rel) => !canMutateRel(rel, identity))) {
-      return res.status(403).json({ error: 'folder contains restricted files only their owner can replace' });
-    }
     if (fs.readdirSync(dir.abs).length && !force) {
       return res.status(409).json({ error: `${dir.rel} already holds files that publishing a site there would replace; pass force to replace them`, code: 'FOLDER_EXISTS', files: existing });
     }

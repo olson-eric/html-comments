@@ -167,6 +167,46 @@ test('sites', async (t) => {
     assert.strictEqual((await raw('private/app/assets/app.css', owner)).text, 'p{}');
   });
 
+  await t.test('owner-only mode on a site covers every page and its comments', async () => {
+    const owner = { 'X-Test-User': 'eric@corp.com' };
+    const other = { 'X-Test-User': 'ann@corp.com' };
+    assert.strictEqual((await publish('team/app', site('q{}'), {}, owner)).status, 200);
+    const set = await json('/api/file/permissions?path=team/app/index', { method: 'PUT', body: { visibility: 'everyone', mutations: 'owner' }, headers: owner });
+    assert.strictEqual(set.status, 200);
+    assert.strictEqual((await json('/api/sites?path=team/app')).body.mutations, 'owner');
+    // Anyone still reads and comments; only the owner republishes or deletes.
+    assert.strictEqual((await raw('team/app/assets/app.css')).status, 200);
+    assert.strictEqual((await publish('team/app', site('q{color:red}'), { force: true }, other)).status, 403);
+    assert.strictEqual((await json('/api/sites?path=team/app', { method: 'DELETE', headers: other })).status, 403);
+    const archive = await json('/api/archive?path=team/app/about', { method: 'POST', body: { archived: true }, headers: other });
+    assert.strictEqual(archive.status, 403);
+    const comment = await json('/api/file/comments?path=team/app/about', {
+      method: 'POST',
+      body: { anchor: { startIdx: 0, length: 5, quote: 'About' }, text: 'mine' },
+      headers: other,
+    });
+    assert.strictEqual(comment.status, 200);
+    const ownerDelete = await json(`/api/file/comments/${comment.body.id}?path=team/app/about`, { method: 'DELETE', headers: owner });
+    assert.strictEqual(ownerDelete.status, 403);
+    assert.strictEqual((await publish('team/app', site('q{color:blue}'), { force: true }, owner)).status, 200);
+  });
+
+  await t.test('deleted restricted files and sites keep their path claimed', async () => {
+    const owner = { 'X-Test-User': 'eric@corp.com' };
+    const mallory = { 'X-Test-User': 'mallory@corp.com' };
+    // A private document, deleted: its comments and entry stay.
+    await fetch(`${base}/api/upload/claimed/notes.md`, { method: 'PUT', body: '# Notes\n', headers: owner });
+    await json('/api/file/permissions?path=claimed/notes', { method: 'PUT', body: { visibility: 'private' }, headers: owner });
+    await fetch(`${base}/api/upload/claimed/notes.md`, { method: 'DELETE', headers: owner });
+    assert.strictEqual((await publish('claimed', site('x{}'), { force: true }, mallory)).status, 403);
+    // A private site, deleted: no one else can move a folder onto its path.
+    assert.strictEqual((await json('/api/sites?path=private/app', { method: 'DELETE', headers: owner })).status, 200);
+    await publish('loose/app', site('y{}'), {}, mallory);
+    const takeover = await json('/api/move', { method: 'POST', body: { from: 'loose/app', to: 'private/app' }, headers: mallory });
+    assert.strictEqual(takeover.status, 403);
+    assert.strictEqual((await publish('private/app', site('z{}'), {}, mallory)).status, 404);
+  });
+
   await t.test('moving a site folder moves its record, and deleting it keeps comments', async () => {
     await json('/api/file/comments?path=docs/app/about', {
       method: 'POST',
