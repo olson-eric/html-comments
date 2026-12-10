@@ -34,6 +34,8 @@ Environment:
                         email in TRUST_IDENTITY_HEADER, except GET /health (default: 0)
   COMMENT_TEXT_EDITS    Set to off to reject comment PATCH bodies that are not exactly
                         one of resolve/reopen, restore, or reattach (default: on)
+  PAGE_SCRIPTS          Set to on to let served pages run their scripts as whoever
+                        views them; only where every uploader is trusted (default: off)
   LOG_MODE              Set to counts to log only fixed codes and counts, never a
                         body, path, query, identity or stack (default: unset)
   PORT                  Listen port (default: 4747)
@@ -178,6 +180,22 @@ if (REQUIRE_IDENTITY && !TRUST_IDENTITY_HEADER) startupFail('identity_header_uns
 // COMMENT_TEXT_EDITS=off: a comment PATCH must be exactly one of resolve or
 // reopen, restore, or reattach; nothing can change a comment's text.
 const COMMENT_TEXT_EDITS = envChoice('COMMENT_TEXT_EDITS', { '': true, on: true, off: false }, 'invalid_comment_text_edits');
+
+// PAGE_SCRIPTS=on: served pages run their scripts on the app's origin, as
+// whoever views them. Off (the default), every response that carries document
+// content is sandboxed without allow-scripts or allow-forms, so an uploaded
+// page can't act as its viewer, even when opened directly rather than in the
+// viewer. allow-same-origin stays so the viewer can still reach into the page
+// and the page's own images and CSS still load with the viewer's sign-in.
+const PAGE_SCRIPTS = envChoice('PAGE_SCRIPTS', { '': false, off: false, on: true }, 'invalid_page_scripts');
+// allow-modals lets the viewer's Export to PDF call print() on the page.
+const PAGE_CSP = 'sandbox allow-same-origin allow-popups allow-popups-to-escape-sandbox allow-modals';
+
+// Chrome refuses to show a PDF in a sandboxed document, and its PDF viewer
+// doesn't run a document's scripts on the app's origin anyway.
+function sandboxPage(res, rel) {
+  if (!PAGE_SCRIPTS && fileKind(rel) !== 'pdf') res.set('Content-Security-Policy', PAGE_CSP);
+}
 
 const errorCounts = new Map();
 function countError(code) {
@@ -342,6 +360,18 @@ if (REQUIRE_IDENTITY) {
     next();
   });
 }
+// Changes come only from this app's own pages and from clients that aren't
+// browsers (the CLI and agents send no Sec-Fetch-Site). A browser marks a
+// request from another site, or from a sandboxed page with no origin, so a
+// form or script elsewhere can't make a change as the person viewing it.
+app.use((req, res, next) => {
+  if (req.method === 'GET' || req.method === 'HEAD') return next();
+  const site = req.get('Sec-Fetch-Site');
+  if (site === 'cross-site' || site === 'same-site' || req.get('Origin') === 'null') {
+    return res.status(403).json({ error: 'cross_site_request' });
+  }
+  next();
+});
 app.use((req, res, next) => (isRawUpload(req) ? next() : jsonParser(req, res, next)));
 const router = new web.Router();
 
@@ -1526,6 +1556,7 @@ router.get('/api/file', (req, res) => {
     mutations: ownerOnly(p) ? 'owner' : 'everyone',
     editable: UPLOADS_ENABLED && ['html', 'markdown'].includes(f.kind) && canMutateRel(f.rel, identityFor(req)),
     scripted: isScripted(f) || undefined,
+    scriptsOff: (!PAGE_SCRIPTS && isScripted(f)) || undefined,
     comments: activeComments(data),
   });
 });
@@ -1539,6 +1570,7 @@ router.get('/api/file/html', (req, res) => {
   if (['image', 'pdf', 'video'].includes(f.kind)) {
     return res.status(400).json({ error: 'not renderable as html; fetch via /raw/' });
   }
+  sandboxPage(res, f.rel);
   if (f.kind === 'markdown') {
     return res.type('text/html; charset=utf-8').send(markdownDocument(f));
   }
@@ -2092,6 +2124,7 @@ router.get('/api/file/versions/:vid/raw', (req, res) => {
   if (!requireReadable(req, res, f.rel)) return;
   const version = findVersion(f, req.params.vid);
   if (!version) return res.status(404).json({ error: 'version not found' });
+  sandboxPage(res, f.rel);
   res.type(path.extname(f.rel)).send(fs.readFileSync(version.abs));
 });
 
@@ -2288,6 +2321,8 @@ router.get(/^\/raw\/(.+)$/, (req, res, next) => {
     res.set('Pragma', 'no-cache');
     res.set('Expires', '0');
   }
+  // Every file, not just doc kinds: an .xml or .xhtml asset runs script too.
+  sandboxPage(res, f.rel);
   if (LOG_COUNTS) return sendFileCounted(req, res, next, f.abs, req.query.download === '1' ? path.basename(f.rel) : null);
   if (req.query.download === '1') return res.download(f.abs, path.basename(f.rel));
   res.sendFile(f.abs);
@@ -2317,6 +2352,7 @@ router.get(/^\/render\/(.+)$/, (req, res) => {
   const f = resolveFile(rel);
   if (!f || !['markdown', 'json'].includes(f.kind)) return res.status(404).send('not found');
   if (!canRead(req, f.rel)) return res.status(404).send('not found');
+  sandboxPage(res, f.rel);
   res.type('text/html; charset=utf-8').send(f.kind === 'markdown' ? markdownDocument(f) : jsonDocument(f));
 });
 

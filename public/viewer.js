@@ -722,6 +722,7 @@ async function bootstrap() {
   exportRaw.download = state.meta.name;
   exportBtn.disabled = false;
   editDocumentBtn.hidden = !state.meta.editable;
+  document.getElementById('scripts-off-notice').hidden = !state.meta.scriptsOff;
   document.getElementById('page-title').textContent = state.meta.title;
   await renderBreadcrumb();
   document.title = `${state.meta.title} — html-comments`;
@@ -2529,7 +2530,8 @@ function textOffsetOf(node, offset, root) {
 // state as the viewer. Tied to the version this frame loaded.
 function scheduleAnchorReport() {
   clearTimeout(anchorReportTimer);
-  if (!state.meta.scripted) return;
+  // Without its scripts running, the page lacks the text they would write.
+  if (!state.meta.scripted || state.meta.scriptsOff) return;
   const modifiedAt = lastDocModifiedAt;
   anchorReportTimer = setTimeout(() => reportAnchorStatus(modifiedAt), ANCHOR_REPORT_DELAY_MS);
 }

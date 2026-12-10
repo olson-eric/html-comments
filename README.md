@@ -10,7 +10,7 @@ Built for reviewing artifacts produced by coding agents — design docs, feature
 
 Supported file kinds:
 
-- **HTML** (`.html`, `.htm`) — rendered as-is in a sandboxed iframe.
+- **HTML** (`.html`, `.htm`) — rendered as-is in a sandboxed iframe. Their scripts don't run unless `PAGE_SCRIPTS=on` (see [Security notes](#security-notes)).
 - **Markdown** (`.md`, `.markdown`) — rendered to HTML server-side (headings, lists, tables, code blocks, images, links). Comment anchoring works exactly like HTML: select rendered text.
 - **JSON and JSONL** (`.json`, `.jsonl`) — shown as escaped, monospaced source text. Select any text to anchor a comment to its exact source range.
 - **PDF** (`.pdf`) — rendered page by page; comments are anchored to rectangular regions you draw on a specific page.
@@ -343,7 +343,7 @@ The same flag enables rename and archive:
 | `POST` | `/api/move` | `{ from, to }` | Rename/move a file (`to` is a real filename with extension) or a whole folder. Comment threads are keyed by path, so they migrate with the move — and the old doc path gets a **tombstone**: viewer links shared before the rename redirect to the new location. Refuses to overwrite an existing destination (409). |
 | `POST` | `/api/archive?path=...` | `{ archived: true\|false }` | Flag a file archived (or un-archive it). A flag, not a move: the path, shared links, and comments are untouched; `/api/tree` reports `archived: true` and the UI hides it behind a "Show archived" toggle. |
 
-**Security caveat:** uploaded HTML runs its scripts same-origin when viewed, like any served page. Only enable uploads on deployments where everyone who can reach the service is trusted — behind your auth proxy or on a private network.
+**Security caveat:** with `PAGE_SCRIPTS=on`, uploaded HTML runs its scripts as whoever views it. Turn it on only where everyone who can upload is trusted. See [Security notes](#security-notes).
 
 ### Example agent workflow
 
@@ -391,6 +391,7 @@ curl -s "http://localhost:4747/api/updates?since=$SINCE" \
 - `VIDEO_VERSIONS_KEEP` (default `3`) — the same for `.mp4` and `.webm` files, which are large, so they keep fewer.
 - `NO_CACHE_PATHS` (default none) — comma-separated file paths relative to the served directory, e.g. `index.html,reports/latest.html`, that `/raw/` serves with `Cache-Control: no-store` (plus `Pragma: no-cache` and `Expires: 0`), for generated pages a browser must refetch on every load. Other files keep the default `Cache-Control: public, max-age=0`, which revalidates against the file's ETag.
 - `DEFAULT_VISIBILITY` (default `private`) — what a signed-in user's first upload of a path defaults to: `private` (only the uploader until they share it) or `everyone`. Only meaningful alongside `TRUST_IDENTITY_HEADER`; anonymous uploads have no owner and are always visible to everyone.
+- `PAGE_SCRIPTS` (default `off`; `on` to enable) — let served pages run their scripts. Off, pages that build their content with scripts, such as interactive mockups and charts, show only their static HTML, and the viewer says so above the page. **On, any page's scripts act as whoever views it**: they can read every document that person can see, change its sharing, and comment as them, so private sharing and owner-only mode don't protect anyone from another uploader. Turn it on only where everyone who can upload or place files in the served directory is trusted. An unrecognized value stops startup with `{"fatal":"invalid_page_scripts"}`.
 - `DEFAULT_MUTATIONS` (default `everyone`) — set to `owner` to start a signed-in user's first upload of a path in [owner-only mode](#sharing). Only meaningful alongside `TRUST_IDENTITY_HEADER`. An unrecognized value stops startup with `{"fatal":"invalid_default_mutations"}`.
 - `TRUST_IDENTITY_HEADER` (default unset) — name of a request header carrying a verified identity, e.g. `X-Forwarded-Email` from an authenticating reverse proxy. When set, the header value stamps authorship on comments, replies, and uploads (overriding any client-supplied name — the UI shows the signed-in name and locks the field), appears in audit logs, `/api/root` reports it (with a derived home-folder suggestion, e.g. `eric.olson@corp.com` → `eric_olson`), and it is the identity that per-document [sharing](#sharing) is evaluated against. **Only set this when an auth proxy in front of the app strips inbound copies of the header** — otherwise any client can spoof it. Leave unset (the default) and authorship stays client-supplied exactly as before.
 - `HOME_SLUG_SEPARATOR` (default `_`; `-` for hyphens) — how the home-folder suggestion joins words. The email local part is lowercased, runs of other characters are collapsed to the separator, and separators are trimmed from both ends. With `_`, hyphens are kept as typed (`mary-jane.o@corp.com` → `mary-jane_o`); with `-`, every run outside `a-z0-9` becomes one hyphen (`mary-jane-o`). Any other value stops startup with `{"fatal":"invalid_home_slug_separator"}`.
@@ -570,7 +571,11 @@ The proxy **must strip inbound copies** of the identity header before setting it
 
 Evaluating html-comments for a locked-down environment? Start with the one-page [security review guide](docs/SECURITY-REVIEW.md).
 
-Pages render inside an `<iframe sandbox="allow-same-origin allow-scripts allow-popups allow-forms">`. Scripts in the rendered HTML can run; only host pages you trust. Markdown is rendered with HTML escaped and link/image URLs restricted to http(s)/mailto/relative. There is no authentication — put it behind your dev-server's auth (basic auth, Tailscale, etc.) if you want to share with coworkers over the public internet.
+Served pages don't run their scripts. Every response that carries document content (`/raw/`, `/render/`, `/api/file/html`, and old versions) has `Content-Security-Policy: sandbox allow-same-origin allow-popups allow-popups-to-escape-sandbox allow-modals`, so scripts and forms are off even when someone opens a raw link directly instead of in the viewer. Pages stay on the app's origin, so their relative images and CSS still load with the viewer's sign-in. PDFs are the exception, since browsers refuse to show them in a sandbox. `PAGE_SCRIPTS=on` drops the header, and then a page's scripts act as whoever views it (see `PAGE_SCRIPTS` under [Configuration](#configuration)).
+
+Requests that change anything are refused with `403 {"error":"cross_site_request"}` when the browser marks them as coming from another site (`Sec-Fetch-Site: cross-site` or `same-site`) or from a sandboxed page (`Origin: null`). The app's own pages, the CLI and agents are unaffected.
+
+Markdown is rendered with HTML escaped and link/image URLs restricted to http(s)/mailto/relative. There is no authentication — put it behind your dev-server's auth (basic auth, Tailscale, etc.) if you want to share with coworkers over the public internet.
 
 `/raw/` refuses service-worker script requests, so a served page's script can't install a worker that outlives the page.
 
