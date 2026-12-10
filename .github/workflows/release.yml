@@ -217,7 +217,16 @@ jobs:
           DIGEST: ${{ steps.build.outputs.digest }}
           CHART_DIGEST: ${{ steps.chart.outputs.digest }}
         run: |
+          # The release notes start with this version's CHANGELOG.md section
+          # (its "## X.Y.Z (date)" heading down to the next "## " heading).
+          awk -v v="$VERSION" '/^## / { on = (index($0, "## " v " ") == 1) ; next } on' CHANGELOG.md > changes.md
           {
+            if grep -q '[^[:space:]]' changes.md; then
+              cat changes.md
+              echo
+              echo "---"
+              echo
+            fi
             echo "Container image: \`${IMAGE}:${VERSION}\`"
             echo
             echo "Digest: \`${IMAGE}@${DIGEST}\`"
