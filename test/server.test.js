@@ -32,7 +32,29 @@ fs.writeFileSync(
 fs.writeFileSync(path.join(ROOT, 'a.md'), '# a\n');
 fs.writeFileSync(path.join(ROOT, 'a.md.html'), '<html><body>a.md.html</body></html>');
 
-const { app, resolveFile, docPathFor } = require('../server.js');
+const { app, resolveFile, docPathFor, extractTitle, extractMarkdownTitle, htmlBodyText } = require('../server.js');
+
+test('titles and page text of 1 MB of unclosed markup take well under a second', () => {
+  // The regexes these replaced rescanned the rest of the input from every
+  // unclosed tag or heading space: a 4 KB markdown file blocked the server for
+  // 25 s, and a 300 KB page of "<" for 30 s.
+  const n = 1 << 20;
+  const cases = [
+    [extractMarkdownTitle, '# a' + ' '.repeat(n) + 'b', 'a' + ' '.repeat(n) + 'b'],
+    [extractTitle, '<title'.repeat(n / 8), null],
+    [extractTitle, '<title>a<'.repeat(n / 8), null],
+    [htmlBodyText, '<'.repeat(n), '<'.repeat(n)],
+    [htmlBodyText, '<!--'.repeat(n / 4), '<!--'.repeat(n / 4)],
+    [htmlBodyText, '<body>'.repeat(n / 8), ''],
+    [htmlBodyText, '<head>'.repeat(n / 8) + 'text', 'text'],
+  ];
+  for (const [fn, input, expected] of cases) {
+    const start = performance.now();
+    assert.strictEqual(fn(input), expected);
+    const ms = performance.now() - start;
+    assert.ok(ms < 1000, `${fn.name}(${JSON.stringify(input.slice(0, 12))}…) took ${Math.round(ms)} ms`);
+  }
+});
 
 test('resolveFile resolves extension-free doc paths by priority', () => {
   const f = resolveFile('docs/spec');

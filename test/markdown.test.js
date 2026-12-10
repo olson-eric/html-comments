@@ -59,6 +59,21 @@ test('a heading containing \\r or a Unicode line separator renders instead of ha
   assert.equal(doc('# a\u2028b\n\ntext'), '<h1>a\u2028b</h1><p>text</p>');
 });
 
+test('1 MB of unclosed links, images, fences, or list markers renders in well under a second', () => {
+  // Each of these used to take quadratic time: 200 KB of "[" took 14 s.
+  const n = 1 << 20;
+  const cases = [
+    '['.repeat(n), '[a]('.repeat(n / 4), '!['.repeat(n / 2), '![a]('.repeat(n / 5), '```' + 'a'.repeat(n),
+    '- ' + ' '.repeat(n) + 'a\rb', '1. ' + ' '.repeat(n) + 'a\rb',
+  ];
+  for (const src of cases) {
+    const start = performance.now();
+    doc(src);
+    const ms = performance.now() - start;
+    assert.ok(ms < 1000, `${JSON.stringify(src.slice(0, 12))}… took ${Math.round(ms)} ms`);
+  }
+});
+
 test('safeUrl refuses schemes browsers still read as javascript:', () => {
   // Browsers drop tabs/newlines anywhere and leading control chars or spaces.
   for (const url of ['java\tscript:alert(1)', 'java\nscript:alert(1)', ' javascript:alert(1)', '\x01javascript:alert(1)', 'JavaScript:alert(1)']) {
