@@ -271,7 +271,7 @@ copyLinkBtn.addEventListener('click', copyLink);
 // Copy link points at what you're looking at: the selected text, else the
 // active comment, else the section scrolled into view, else the document.
 async function copyLink() {
-  const target = currentLinkTarget();
+  const target = await currentLinkTarget();
   if (!(await copyText(viewerLink(target.hash)))) return;
   if (target.label) flash(`Link to ${target.label} copied`);
   copyLinkBtn.classList.add('copied');
@@ -289,86 +289,214 @@ function viewerLink(hash) {
   return url.toString();
 }
 
-function frameDocument() {
-  if (!state.meta || isImageDoc() || isPdfDoc() || isVideoDoc()) return null;
+// ----- The framed page -----
+// A PageAgent (page-agent.js) does all the work inside #page-frame. A page
+// without scripts shares the app's origin and the viewer calls the agent
+// directly; a page with scripts runs them in a sandbox with no origin, where
+// the server inlines the agent and it answers over postMessage. Its scripts
+// can then imitate the agent, so every event and result from the page is
+// checked here as untrusted input, and the page is only ever told where to
+// draw highlights, never anything that would let it act for the reader.
+const FRAME_SANDBOX = frame.getAttribute('sandbox');
+const SANDBOXED_FRAME = 'allow-scripts allow-popups allow-popups-to-escape-sandbox allow-modals';
+let pageAgent = null;
+let pageKey = null;
+let pageReady = false;
+const pageCalls = new Map();
+let pageCallSeq = 0;
+
+function isFramedDoc() {
+  return !!state.meta && !isImageDoc() && !isPdfDoc() && !isVideoDoc();
+}
+
+// Loads the document into the frame, with a fresh key for a sandboxed page.
+function loadFrame(bust) {
+  pageReady = false;
+  pageAgent = null;
+  for (const resolve of pageCalls.values()) resolve(null);
+  pageCalls.clear();
+  const sandboxed = !!state.meta.sandboxed;
+  frame.setAttribute('sandbox', sandboxed ? SANDBOXED_FRAME : FRAME_SANDBOX);
+  const query = new URLSearchParams();
+  if (sandboxed) {
+    pageKey = Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, '0')).join('');
+    query.set('hc-frame', pageKey);
+  }
+  if (bust) query.set('_t', Date.now());
+  const qs = query.toString();
+  frame.src = `${docUrl()}${qs ? `?${qs}` : ''}`;
+}
+
+function onFrameLoad() {
+  pageReady = false;
+  pageAgent = null;
+  // A sandboxed page announces itself once its own scripts have run.
+  if (state.meta.sandboxed) return;
   const doc = frame.contentDocument;
-  return doc && doc.body ? doc : null;
+  if (!doc || !doc.body) return;
+  pageAgent = PageAgent.create(doc, onPageEvent, DocAnchors);
+  onPageReady();
 }
 
-function currentLinkTarget() {
-  const doc = frameDocument();
-  const sel = doc && doc.getSelection();
-  if (sel && !sel.isCollapsed && sel.toString().trim()) {
-    const anchor = serializeRange(sel.getRangeAt(0), doc.body);
-    if (anchor) return { hash: DocAnchors.quoteFragment(anchor), label: 'selection' };
+window.addEventListener('message', (e) => {
+  if (!state.meta || !state.meta.sandboxed || e.source !== frame.contentWindow) return;
+  const msg = e.data;
+  if (!msg || typeof msg !== 'object' || msg.hc !== pageKey) return;
+  if (typeof msg.reply === 'number') {
+    const resolve = pageCalls.get(msg.reply);
+    pageCalls.delete(msg.reply);
+    if (resolve) resolve(msg.result);
+  } else if (msg.event === 'ready') {
+    if (!pageReady) onPageReady();
+  } else if (pageReady) {
+    onPageEvent(msg.event, msg.data);
   }
+});
+
+function onPageReady() {
+  pageReady = true;
+  // A reloaded document may have moved the linked text.
+  linkTarget = null;
+  applyDarkPage();
+  renderHighlights();
+  renderSidebar();
+  restoreFrameScroll(pendingFrameScroll);
+  pendingFrameScroll = null;
+  applyPendingLocationHash();
+  scheduleAnchorReport();
+}
+
+// Resolves to the agent's answer, or null when there is no page to ask.
+function callPage(cmd, args) {
+  if (!pageReady || !isFramedDoc()) return Promise.resolve(null);
+  if (pageAgent) {
+    try {
+      const result = pageAgent.handle(cmd, args);
+      return Promise.resolve(result === undefined ? null : result);
+    } catch {
+      return Promise.resolve(null);
+    }
+  }
+  return new Promise((resolve) => {
+    const id = ++pageCallSeq;
+    pageCalls.set(id, resolve);
+    frame.contentWindow.postMessage({ hc: pageKey, id, cmd, args }, '*');
+    setTimeout(() => {
+      if (pageCalls.delete(id)) resolve(null);
+    }, 5000);
+  });
+}
+
+const isNum = (v) => typeof v === 'number' && Number.isFinite(v);
+const isStr = (v, max = 100000) => typeof v === 'string' && v.length <= max;
+
+function validTextAnchor(a) {
+  return !!a && isNum(a.startIdx) && a.startIdx >= 0 && isNum(a.length) && a.length > 0 &&
+    isStr(a.quote) && isStr(a.contextBefore, 1000) && isStr(a.contextAfter, 1000);
+}
+
+function validRegionAnchor(a) {
+  return !!a && a.type === 'region' && ['x', 'y', 'w', 'h'].every((k) => isNum(a[k]) && a[k] >= 0 && a[k] <= 1) &&
+    isStr(a.imageSrc, 4000) && ['imageIndex', 'imageOccurrence', 'imageWidth', 'imageHeight'].every((k) => isNum(a[k]));
+}
+
+function knownComment(id) {
+  return typeof id === 'string' && state.comments.some((c) => c.id === id);
+}
+
+function onPageEvent(event, data) {
+  if (event === 'click') {
+    closeFolderMenu();
+  } else if (event === 'selection') {
+    if (data && validTextAnchor(data.anchor) && isNum(data.left) && isNum(data.bottom)) {
+      const { startIdx, length, quote, contextBefore, contextAfter } = data.anchor;
+      showCommentPopover({ startIdx, length, quote, contextBefore, contextAfter }, data.left, data.bottom, true);
+    } else {
+      popover.hidden = true;
+    }
+  } else if (event === 'region') {
+    if (data && validRegionAnchor(data.anchor) && isNum(data.left) && isNum(data.bottom)) {
+      const a = data.anchor;
+      const anchor = { type: 'region', x: a.x, y: a.y, w: a.w, h: a.h, imageSrc: a.imageSrc, imageIndex: a.imageIndex, imageOccurrence: a.imageOccurrence, imageWidth: a.imageWidth, imageHeight: a.imageHeight };
+      showCommentPopover(anchor, data.left, data.bottom, false);
+    }
+  } else if (event === 'activate') {
+    if (knownComment(data)) {
+      setActiveComment(data, { scrollSidebar: true });
+    } else if (data === null) {
+      setActiveComment(null);
+      linkTarget = null;
+    }
+  } else if (event === 'fragment') {
+    if (isStr(data, 4000) && data.startsWith('#')) navigateToFragment(data);
+  } else if (event === 'link') {
+    if (data && isStr(data.url, 8000)) followPageLink(data.url, !!data.newTab);
+  } else if (event === 'sectionLink') {
+    if (data && isStr(data.id, 1000) && isStr(data.text, 1000)) copySectionLink(data.id, data.text);
+  } else if (event === 'imageLoad' || event === 'changed') {
+    renderHighlights();
+  }
+}
+
+// A link in the page: another document opens in the viewer, anything else
+// in a new tab. Only http(s) URLs are followed; a page could ask for any.
+function followPageLink(href, newTab) {
+  let url;
+  try {
+    url = new URL(href, document.baseURI);
+  } catch {
+    return;
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return;
+  const docPath = documentPathForLink(url.href, location.origin, appRoot, treeCache);
+  if (docPath === state.meta.path && url.hash && !newTab) {
+    navigateToFragment(url.hash);
+  } else if (docPath) {
+    const viewerUrl = new URL(`v/${encodePath(docPath)}${url.hash}`, document.baseURI).toString();
+    if (newTab) window.open(viewerUrl, '_blank', 'noopener,noreferrer');
+    else location.assign(viewerUrl);
+  } else {
+    window.open(url.href, '_blank', 'noopener,noreferrer');
+  }
+}
+
+function showCommentPopover(anchor, left, bottom, isText) {
+  state.pendingAnchor = anchor;
+  document.getElementById('start-comment').textContent = state.reattachCommentId ? '🔗 Re-attach comment' : '💬 Add comment';
+  copySelectionLinkBtn.hidden = !isText;
+  const paneRect = document.querySelector('.page-pane').getBoundingClientRect();
+  const frameRect = frame.getBoundingClientRect();
+  popover.style.left = `${frameRect.left - paneRect.left + left}px`;
+  popover.style.top = `${frameRect.top - paneRect.top + bottom + 6}px`;
+  popover.hidden = false;
+}
+
+async function currentLinkTarget() {
+  const now = await callPage('linkTarget');
+  if (now && validTextAnchor(now.selection)) return { hash: DocAnchors.quoteFragment(now.selection), label: 'selection' };
   if (state.activeCommentId) return { hash: DocAnchors.commentFragment(state.activeCommentId), label: 'comment' };
-  const heading = doc && headingInView(doc);
-  if (heading) return { hash: DocAnchors.idFragment(heading.id), label: `“${truncate(heading.textContent.trim(), 60)}”` };
-  return { hash: '', label: '' };
-}
-
-// The section being read: the last heading above the top quarter of the
-// frame. Nothing while the document is scrolled to the very top.
-function headingInView(doc) {
-  const win = doc.defaultView;
-  if (!win || win.scrollY < 1) return null;
-  let current = null;
-  for (const heading of documentHeadings(doc)) {
-    if (!heading.id) continue;
-    const rect = heading.getBoundingClientRect();
-    if (!rect.height) continue;
-    if (rect.top > win.innerHeight / 4) break;
-    current = heading;
+  const heading = now && now.heading;
+  if (heading && isStr(heading.id, 1000) && heading.id && isStr(heading.text, 1000)) {
+    return { hash: DocAnchors.idFragment(heading.id), label: `“${truncate(heading.text, 60)}”` };
   }
-  return current;
-}
-
-function documentHeadings(doc) {
-  return Array.from(doc.querySelectorAll('h1, h2, h3, h4, h5, h6'));
+  return { hash: '', label: '' };
 }
 
 // Where the reader is in the framed document, so a reload (an edit on disk or
 // a save from the editor) puts them back in the same section instead of at
-// the top. The section heading is found again by id; if it was renamed, by
-// its position when the outline kept its length, else by its closest text.
-// Edits above it then don't shift what's on screen.
+// the top.
 let pendingFrameScroll = null;
 
-function captureFrameScroll() {
-  const doc = frameDocument();
-  if (!doc) return null;
-  const headings = documentHeadings(doc);
-  const heading = headingInView(doc);
-  return {
-    scrollY: doc.defaultView.scrollY,
-    heading: heading && {
-      id: heading.id,
-      index: headings.indexOf(heading),
-      count: headings.length,
-      top: heading.getBoundingClientRect().top,
-    },
-  };
+async function captureFrameScroll() {
+  const saved = await callPage('captureScroll');
+  if (!saved || !isNum(saved.scrollY)) return null;
+  const h = saved.heading;
+  const heading = h && isStr(h.id, 1000) && isNum(h.index) && isNum(h.count) && isNum(h.top) ? { id: h.id, index: h.index, count: h.count, top: h.top } : null;
+  return { scrollY: saved.scrollY, heading };
 }
 
 function restoreFrameScroll(saved) {
-  const doc = frameDocument();
-  if (!doc || !saved) return;
-  const win = doc.defaultView;
-  if (saved.heading) {
-    const headings = documentHeadings(doc);
-    let heading = headings.find((h) => h.id === saved.heading.id);
-    if (!heading && headings.length === saved.heading.count) heading = headings[saved.heading.index];
-    if (!heading) {
-      const match = DocAnchors.matchHeading(saved.heading.id, headings.map((h) => ({ id: h.id, text: h.textContent })));
-      heading = match && headings[match.index];
-    }
-    if (heading) {
-      win.scrollBy(0, heading.getBoundingClientRect().top - saved.heading.top);
-      return;
-    }
-  }
-  win.scrollTo(0, saved.scrollY);
+  if (saved) callPage('restoreScroll', saved);
 }
 
 // ----- Anchor links -----
@@ -376,10 +504,9 @@ function restoreFrameScroll(saved) {
 // or an element/heading id inside the framed document (see doc-anchors.js).
 let pendingLocationHash = Boolean(location.hash);
 let lastAppliedHash = null;
-// Rendered-text range a #q= link resolved to, painted with the CSS Custom
-// Highlight API so the document's DOM (and comment offsets) stay untouched.
+// Rendered-text range a #q= link resolved to; the page paints it without
+// touching its DOM, so comment offsets stay valid.
 let linkTarget = null;
-const LINK_HIGHLIGHT = 'hc-link-target';
 
 window.addEventListener('hashchange', onLocationHashChange);
 window.addEventListener('popstate', onLocationHashChange);
@@ -414,10 +541,9 @@ function applyLocationHash(opts = {}) {
     goToComment(fragment.id);
     return;
   }
-  const doc = frameDocument();
-  if (!doc) return;
-  if (fragment.type === 'quote') goToQuote(doc, fragment, opts);
-  else goToId(doc, fragment.id, opts);
+  if (!isFramedDoc()) return;
+  if (fragment.type === 'quote') goToQuote(fragment, opts);
+  else goToId(fragment.id, opts);
 }
 
 function goToComment(id) {
@@ -433,121 +559,34 @@ function goToComment(id) {
   setActiveComment(id, { scrollFrame: true, scrollSidebar: true });
 }
 
-function goToQuote(doc, fragment, opts) {
-  const match = AnchorResolver.resolveAnchor(collectText(doc.body), DocAnchors.quoteAnchor(fragment));
+async function goToQuote(fragment, opts) {
+  const text = await callPage('text');
+  if (typeof text !== 'string') return;
+  const match = AnchorResolver.resolveAnchor(text, DocAnchors.quoteAnchor(fragment));
   if (!match) {
     flash('The linked text is no longer in this document');
     return;
   }
   linkTarget = { startIdx: match.startIdx, length: match.length };
-  const range = paintLinkTarget();
-  const el = range && (range.startContainer.nodeType === Node.TEXT_NODE ? range.startContainer.parentElement : range.startContainer);
-  if (el) el.scrollIntoView({ block: 'center', behavior: opts.smooth ? 'smooth' : 'auto' });
+  callPage('showLinkTarget', { ...linkTarget, smooth: !!opts.smooth });
 }
 
-function goToId(doc, id, opts) {
-  let el = doc.getElementById(id) || doc.getElementsByName(id)[0];
-  if (!el) {
-    const headings = documentHeadings(doc);
-    const match = DocAnchors.matchHeading(id, headings.map((h) => ({ id: h.id, text: h.textContent })));
-    if (match) {
-      el = headings[match.index];
-      if (!match.exact) flash(`Section “${id}” not found — showing the closest match`);
-    }
-  }
-  if (!el) {
-    // Not a section we know; the document may route on its own hash.
-    doc.defaultView.location.hash = id;
-    if (/^[\p{L}\p{N}_-]+$/u.test(id) && !doc.getElementById(id)) flash(`Section “${id}” not found`);
-    return;
-  }
-  el.scrollIntoView({ block: 'start', behavior: opts.smooth ? 'smooth' : 'auto' });
-  el.classList.remove('hc-link-flash');
-  void el.offsetWidth; // restart the animation when linking to the same element twice
-  el.classList.add('hc-link-flash');
-}
-
-// Whether the viewer should handle an in-document "#…" link itself rather
-// than leaving it to the document (which may use the hash for routing).
-function isViewerFragment(doc, hash) {
-  const fragment = DocAnchors.parseFragment(hash);
-  if (!fragment) return false;
-  if (fragment.type !== 'id') return true;
-  if (doc.getElementById(fragment.id) || doc.getElementsByName(fragment.id).length) return true;
-  return !!DocAnchors.matchHeading(fragment.id, documentHeadings(doc).map((h) => ({ id: h.id, text: h.textContent })));
-}
-
-function rangeFromOffsets(root, startIdx, endIdx) {
-  const doc = root.ownerDocument;
-  const walker = doc.createTreeWalker(root, NodeFilter.SHOW_TEXT, null);
-  const range = doc.createRange();
-  let total = 0;
-  let started = false;
-  let n;
-  while ((n = walker.nextNode())) {
-    const end = total + n.nodeValue.length;
-    if (!started && startIdx < end) {
-      range.setStart(n, startIdx - total);
-      started = true;
-    }
-    if (started && endIdx <= end) {
-      range.setEnd(n, endIdx - total);
-      return range;
-    }
-    total = end;
-  }
-  return null;
-}
-
-// Highlights split text nodes when they re-render, which collapses live
-// ranges, so the link target is repainted from offsets after each render.
-function paintLinkTarget() {
-  const doc = frameDocument();
-  if (!doc || !linkTarget) return null;
-  const range = rangeFromOffsets(doc.body, linkTarget.startIdx, linkTarget.startIdx + linkTarget.length);
-  if (!range) return null;
-  const win = doc.defaultView;
-  if (win.CSS && win.CSS.highlights && win.Highlight) {
-    win.CSS.highlights.set(LINK_HIGHLIGHT, new win.Highlight(range));
-  } else {
-    const sel = doc.getSelection();
-    sel.removeAllRanges();
-    sel.addRange(range);
-  }
-  return range;
+async function goToId(id, opts) {
+  const status = await callPage('goToId', { id, smooth: !!opts.smooth });
+  if (status === 'closest') flash(`Section “${id}” not found — showing the closest match`);
+  else if (status === 'missing' && /^[\p{L}\p{N}_-]+$/u.test(id)) flash(`Section “${id}” not found`);
 }
 
 function clearLinkTarget() {
   linkTarget = null;
-  const win = frame.contentWindow;
-  if (win && win.CSS && win.CSS.highlights) win.CSS.highlights.delete(LINK_HIGHLIGHT);
+  callPage('clearLinkTarget');
 }
 
-// Give headings without an id a GitHub-style slug (markdown documents arrive
-// with them already), and a ¶ link that copies a link to the section. The
-// link has no text node, so rendered-text offsets for comments are unchanged.
-function decorateHeadings(doc) {
-  const slugger = DocAnchors.createSlugger(Array.from(doc.querySelectorAll('[id]'), (el) => el.id));
-  for (const heading of documentHeadings(doc)) {
-    if (!heading.id) {
-      const slug = slugger.slug(heading.textContent);
-      if (!slug) continue;
-      heading.id = slug;
-    }
-    const link = doc.createElement('a');
-    link.className = 'hc-heading-link';
-    link.href = `#${DocAnchors.idFragment(heading.id)}`;
-    link.title = 'Copy link to this section';
-    link.setAttribute('aria-label', 'Copy link to this section');
-    heading.appendChild(link);
-  }
-}
-
-async function copySectionLink(heading) {
-  const hash = DocAnchors.idFragment(heading.id);
+async function copySectionLink(id, text) {
+  const hash = DocAnchors.idFragment(id);
   const copied = copyText(viewerLink(hash));
   navigateToFragment(hash);
-  if (await copied) flash(`Link to “${truncate(heading.textContent.trim(), 60)}” copied`);
+  if (await copied) flash(`Link to “${truncate(text, 60)}” copied`);
 }
 
 async function copyCommentLink(commentId) {
@@ -722,7 +761,6 @@ async function bootstrap() {
   exportRaw.download = state.meta.name;
   exportBtn.disabled = false;
   editDocumentBtn.hidden = !state.meta.editable;
-  document.getElementById('scripts-off-notice').hidden = !state.meta.scriptsOff;
   document.getElementById('page-title').textContent = state.meta.title;
   await renderBreadcrumb();
   document.title = `${state.meta.title} — html-comments`;
@@ -734,19 +772,8 @@ async function bootstrap() {
   } else if (isVideoDoc()) {
     setupVideoMode();
   } else {
-    frame.addEventListener('load', () => {
-      // A reloaded document may have moved the linked text.
-      linkTarget = null;
-      injectFrameHooks();
-      applyDarkPage();
-      renderHighlights();
-      renderSidebar();
-      restoreFrameScroll(pendingFrameScroll);
-      pendingFrameScroll = null;
-      applyPendingLocationHash();
-      scheduleAnchorReport();
-    });
-    frame.src = docUrl();
+    frame.addEventListener('load', onFrameLoad);
+    loadFrame(false);
   }
 
   setInterval(pollComments, POLL_COMMENTS_MS);
@@ -1020,7 +1047,8 @@ html-comments poll --path ${quotedPath} --lease 300
 # Apply each comment, then reply and resolve it.
 html-comments reply ${quotedPath} <comment-id> "What changed" --resolve
 
-# If needed, publish the updated artifact.
+# If needed, publish the updated artifact. Keep an HTML page with scripts in
+# one file: inline its CSS, JavaScript and images (CDN libraries are fine).
 html-comments publish <local-file> --to ${quotedFile}
 
 # After every comment is complete, acknowledge the lease.
@@ -1113,8 +1141,8 @@ async function pollDocument() {
     } else if (isVideoDoc()) {
       pageVideo.src = `${docUrl()}?_t=${Date.now()}`;
     } else {
-      pendingFrameScroll = captureFrameScroll();
-      frame.src = `${docUrl()}?_t=${Date.now()}`;
+      pendingFrameScroll = await captureFrameScroll();
+      loadFrame(true);
     }
   } catch {}
 }
@@ -1132,7 +1160,7 @@ async function openEditor() {
     return;
   }
   editorModifiedAt = state.meta.modifiedAt;
-  editorFrameScroll = captureFrameScroll();
+  editorFrameScroll = await captureFrameScroll();
   editorSource.value = editorOriginal;
   editorTitle.textContent = `Edit ${state.meta.name}`;
   editorStatus.textContent = '';
@@ -1682,7 +1710,7 @@ async function saveDocument() {
     }
     closeEditor(false);
     pendingFrameScroll = editorFrameScroll;
-    frame.src = `${docUrl()}?_t=${Date.now()}`;
+    loadFrame(true);
     flash('Document saved');
   } catch {
     editorStatus.textContent = 'Save failed';
@@ -1691,168 +1719,6 @@ async function saveDocument() {
     editorSave.disabled = false;
     editorCancel.disabled = false;
   }
-}
-
-function injectFrameHooks() {
-  const doc = frame.contentDocument;
-  if (!doc) return;
-  // Frame clicks do not bubble to the viewer's outside-click handler.
-  doc.addEventListener('click', closeFolderMenu, true);
-  const style = doc.createElement('style');
-  style.textContent = `
-    .hc-highlight { background: rgba(255, 213, 79, 0.55); border-bottom: 2px solid rgba(255, 152, 0, 0.7); cursor: pointer; transition: background 0.15s; }
-    .hc-highlight.hc-resolved { background: rgba(200, 200, 200, 0.25); border-bottom: 2px solid rgba(120, 120, 120, 0.4); }
-    .hc-highlight.hc-active { background: rgba(255, 152, 0, 0.6); }
-    svg .hc-highlight { fill: #6b4a00; stroke: rgba(255, 213, 79, 0.9); stroke-width: 3px; paint-order: stroke; stroke-linejoin: round; }
-    svg .hc-highlight.hc-resolved { fill: inherit; stroke: rgba(150, 150, 150, 0.45); }
-    svg .hc-highlight.hc-active { stroke: rgba(255, 152, 0, 0.9); }
-    img { cursor: crosshair; }
-    .hc-nearest { display: inline-block; margin: 0 4px; padding: 0 5px; border: 1.5px dashed #dc2626; border-radius: 999px; background: rgba(254, 226, 226, 0.85); color: #991b1b; font: 600 10px/1.5 system-ui, sans-serif; text-indent: 0; vertical-align: 0.15em; cursor: pointer; user-select: none; }
-    .hc-nearest::after { content: 'removed text'; }
-    .hc-nearest.hc-resolved { border-color: rgba(120, 120, 120, 0.6); background: rgba(220, 220, 220, 0.6); color: #555; }
-    .hc-nearest.hc-active { border-style: solid; box-shadow: 0 0 0 2px rgba(220, 38, 38, 0.25); }
-    .hc-image-region { position: fixed; z-index: 2147483646; box-sizing: border-box; border: 2px solid rgba(255, 152, 0, 0.9); background: rgba(255, 213, 79, 0.25); border-radius: 2px; cursor: pointer; transition: background 0.15s, border-color 0.15s; }
-    .hc-image-region:hover { background: rgba(255, 213, 79, 0.4); }
-    .hc-image-region.hc-resolved { border-color: rgba(130, 130, 130, 0.55); background: rgba(200, 200, 200, 0.15); }
-    .hc-image-region.hc-active { border-color: #2563eb; box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.2); background: rgba(255, 213, 79, 0.35); }
-    .hc-image-region-draft { position: fixed; z-index: 2147483647; box-sizing: border-box; border: 2px dashed #2563eb; background: rgba(37, 99, 235, 0.12); pointer-events: none; }
-    body { padding-bottom: 4rem; }
-    ::highlight(hc-link-target) { background-color: rgba(37, 99, 235, 0.22); text-decoration: underline 2px rgba(37, 99, 235, 0.8); }
-    .hc-link-flash { animation: hc-link-flash 1.8s ease-out; }
-    @keyframes hc-link-flash { from { background-color: rgba(37, 99, 235, 0.18); } to { background-color: transparent; } }
-    .hc-heading-link { margin-left: 0.35em; color: #8c959f !important; font-weight: 400; text-decoration: none !important; opacity: 0; transition: opacity 0.15s; cursor: pointer; user-select: none; }
-    .hc-heading-link::before { content: '¶'; }
-    :is(h1, h2, h3, h4, h5, h6):hover > .hc-heading-link, .hc-heading-link:focus-visible { opacity: 1; }
-  `;
-  doc.head && doc.head.appendChild(style);
-  decorateHeadings(doc);
-
-  setupInlineImageComments(doc);
-  doc.addEventListener('mouseup', onFrameSelection);
-  doc.addEventListener('keyup', onFrameSelection);
-  doc.addEventListener('click', (e) => {
-    if (suppressInlineImageClick) {
-      suppressInlineImageClick = false;
-      e.preventDefault();
-      e.stopPropagation();
-      return;
-    }
-    const link = e.target.closest && e.target.closest('a[href]');
-    if (link) {
-      const href = link.getAttribute('href');
-      if (link.classList.contains('hc-heading-link')) {
-        e.preventDefault();
-        copySectionLink(link.parentElement);
-        return;
-      }
-      // In-page "#…" links update the viewer URL so they can be shared and
-      // navigated back from; fragments the viewer doesn't recognize are left
-      // to the document, which may route on them.
-      if (href && href.startsWith('#')) {
-        if (isViewerFragment(doc, href)) {
-          e.preventDefault();
-          navigateToFragment(href);
-        }
-        return;
-      }
-      if (href) {
-        e.preventDefault();
-        const url = link.href; // resolved absolute URL
-        const docPath = url && documentPathForLink(url, location.origin, appRoot, treeCache);
-        const hash = url && new URL(url).hash;
-        if (docPath === state.meta.path && hash && !(e.metaKey || e.ctrlKey)) {
-          navigateToFragment(hash);
-        } else if (docPath) {
-          const viewerUrl = new URL(`v/${encodePath(docPath)}${hash || ''}`, document.baseURI).toString();
-          if (e.metaKey || e.ctrlKey) window.open(viewerUrl, '_blank', 'noopener,noreferrer');
-          else location.assign(viewerUrl);
-        } else if (url) {
-          window.open(url, '_blank', 'noopener,noreferrer');
-        }
-        return;
-      }
-    }
-    const span = e.target.closest && e.target.closest('.hc-highlight, .hc-nearest');
-    if (span) {
-      const cid = span.dataset.commentId;
-      setActiveComment(cid, { scrollSidebar: true });
-    } else {
-      setActiveComment(null);
-      clearLinkTarget();
-    }
-  });
-}
-
-let suppressInlineImageClick = false;
-
-function setupInlineImageComments(doc) {
-  let drag = null;
-
-  doc.addEventListener('dragstart', (e) => {
-    if (e.target.closest && e.target.closest('img')) e.preventDefault();
-  });
-  doc.addEventListener('mousedown', (e) => {
-    const image = e.target.closest && e.target.closest('img');
-    if (e.button !== 0 || !image) return;
-    const rect = image.getBoundingClientRect();
-    if (!rect.width || !rect.height) return;
-    popover.hidden = true;
-    clearDraftRegion();
-    drag = { image, x0: e.clientX - rect.left, y0: e.clientY - rect.top, rect };
-  });
-  doc.addEventListener('mousemove', (e) => {
-    if (!drag) return;
-    const box = dragBox(drag, e);
-    if (!draftRegionEl) {
-      e.preventDefault();
-      draftRegionEl = doc.createElement('div');
-      draftRegionEl.className = 'hc-image-region-draft';
-      doc.body.appendChild(draftRegionEl);
-    }
-    positionInlineRegion(draftRegionEl, drag.image, box);
-  });
-  doc.addEventListener('mouseup', (e) => {
-    if (!drag) return;
-    const box = dragBox(drag, e);
-    const { image, rect } = drag;
-    drag = null;
-    if (box.w * rect.width < 8 || box.h * rect.height < 8) {
-      clearDraftRegion();
-      return;
-    }
-    e.preventDefault();
-    suppressInlineImageClick = true;
-    setTimeout(() => { suppressInlineImageClick = false; }, 0);
-    positionInlineRegion(draftRegionEl, image, box);
-    const images = Array.from(doc.images);
-    const imageSrc = image.getAttribute('src') || '';
-    state.pendingAnchor = {
-      type: 'region',
-      x: box.x,
-      y: box.y,
-      w: box.w,
-      h: box.h,
-      imageSrc,
-      imageIndex: images.indexOf(image),
-      imageOccurrence: images.filter((candidate) => candidate.getAttribute('src') === imageSrc).indexOf(image),
-      imageWidth: image.naturalWidth,
-      imageHeight: image.naturalHeight,
-    };
-    document.getElementById('start-comment').textContent = state.reattachCommentId ? '🔗 Re-attach comment' : '💬 Add comment';
-    copySelectionLinkBtn.hidden = true;
-    const paneRect = document.querySelector('.page-pane').getBoundingClientRect();
-    const frameRect = frame.getBoundingClientRect();
-    const imageRect = image.getBoundingClientRect();
-    popover.style.left = `${frameRect.left - paneRect.left + imageRect.left + box.x * imageRect.width}px`;
-    popover.style.top = `${frameRect.top - paneRect.top + imageRect.top + (box.y + box.h) * imageRect.height + 6}px`;
-    popover.hidden = false;
-    e.stopImmediatePropagation();
-  });
-  doc.addEventListener('scroll', positionInlineImageHighlights, true);
-  frame.contentWindow.addEventListener('resize', positionInlineImageHighlights);
-  doc.addEventListener('load', (e) => {
-    if (e.target.tagName === 'IMG') renderHighlights();
-  }, true);
 }
 
 // Image mode: the document is a single image shown directly in the pane (no
@@ -2177,37 +2043,12 @@ function positionRegion(el, box) {
   el.style.height = `${box.h * 100}%`;
 }
 
-function positionInlineRegion(el, image, box) {
-  const rect = image.getBoundingClientRect();
-  el.style.left = `${rect.left + box.x * rect.width}px`;
-  el.style.top = `${rect.top + box.y * rect.height}px`;
-  el.style.width = `${box.w * rect.width}px`;
-  el.style.height = `${box.h * rect.height}px`;
-}
-
-function inlineImageForAnchor(doc, anchor) {
-  const images = Array.from(doc.images);
-  const indexed = images[anchor.imageIndex];
-  if (indexed && indexed.getAttribute('src') === anchor.imageSrc) return indexed;
-  const matching = images.filter((image) => image.getAttribute('src') === anchor.imageSrc);
-  return matching[anchor.imageOccurrence || 0] || null;
-}
-
-function positionInlineImageHighlights() {
-  const doc = frame.contentDocument;
-  if (!doc) return;
-  for (const el of doc.querySelectorAll('.hc-image-region')) {
-    const comment = state.comments.find((candidate) => candidate.id === el.dataset.commentId);
-    const image = comment && inlineImageForAnchor(doc, comment.anchor);
-    if (image) positionInlineRegion(el, image, comment.anchor);
-  }
-}
-
 function clearDraftRegion() {
   if (draftRegionEl) {
     draftRegionEl.remove();
     draftRegionEl = null;
   }
+  callPage('clearDraft');
 }
 
 function renderImageHighlights() {
@@ -2277,52 +2118,7 @@ function applyDarkPage() {
   // inverted document), so flip it too — otherwise a transparent or
   // partial-height page shows light behind/around its content.
   frame.style.background = darkPageToggle.checked ? '#161922' : '';
-  const doc = frame.contentDocument;
-  if (!doc) return;
-  const STYLE_ID = 'hc-dark-page';
-  let style = doc.getElementById(STYLE_ID);
-  if (!darkPageToggle.checked) {
-    if (style) style.remove();
-    return;
-  }
-  if (!style) {
-    style = doc.createElement('style');
-    style.id = STYLE_ID;
-    (doc.head || doc.documentElement).appendChild(style);
-  }
-  // Force an opaque LIGHT base so the page-wide invert below turns it dark
-  // (a dark base would get inverted back to light). invert() then flips the
-  // whole document; media is re-inverted so images/video keep real colors.
-  style.textContent = `
-    html { background-color: #ffffff !important; filter: invert(0.92) hue-rotate(180deg); }
-    img, picture, video, canvas, svg, iframe, embed, object,
-    [style*="background-image"], [style*="background: url"], [style*="background:url"] {
-      filter: invert(1) hue-rotate(180deg) !important;
-    }
-  `;
-}
-
-function onFrameSelection() {
-  const doc = frame.contentDocument;
-  const sel = doc.getSelection();
-  if (!sel || sel.isCollapsed || !sel.toString().trim()) {
-    popover.hidden = true;
-    return;
-  }
-  const range = sel.getRangeAt(0);
-  const anchor = serializeRange(range, doc.body);
-  if (!anchor) {
-    popover.hidden = true;
-    return;
-  }
-  state.pendingAnchor = anchor;
-  document.getElementById('start-comment').textContent = state.reattachCommentId ? '🔗 Re-attach comment' : '💬 Add comment';
-  copySelectionLinkBtn.hidden = false;
-  const rect = range.getBoundingClientRect();
-  const frameRect = frame.getBoundingClientRect();
-  popover.style.top = `${frameRect.top + rect.bottom + window.scrollY + 6}px`;
-  popover.style.left = `${frameRect.left + rect.left + window.scrollX}px`;
-  popover.hidden = false;
+  callPage('dark', darkPageToggle.checked);
 }
 
 const copySelectionLinkBtn = document.getElementById('copy-selection-link');
@@ -2498,48 +2294,19 @@ async function loadDeletedComments() {
   }
 }
 
-function serializeRange(range, root) {
-  const startIdx = textOffsetOf(range.startContainer, range.startOffset, root);
-  const endIdx = textOffsetOf(range.endContainer, range.endOffset, root);
-  if (startIdx < 0 || endIdx < 0 || endIdx <= startIdx) return null;
-  const fullText = collectText(root);
-  const quote = fullText.slice(startIdx, endIdx);
-  return {
-    startIdx,
-    length: endIdx - startIdx,
-    quote,
-    contextBefore: fullText.slice(Math.max(0, startIdx - 40), startIdx),
-    contextAfter: fullText.slice(endIdx, endIdx + 40),
-  };
-}
-
-function textOffsetOf(node, offset, root) {
-  if (node !== root && !root.contains(node)) return -1;
-  const range = root.ownerDocument.createRange();
-  try {
-    range.setStart(root, 0);
-    range.setEnd(node, offset);
-  } catch {
-    return -1;
-  }
-  return collectText(range.cloneContents()).length;
-}
-
 // Pages with scripts: tell the server which text anchors the running page
 // still contains, so agents reading the API see the same "text changed"
 // state as the viewer. Tied to the version this frame loaded.
 function scheduleAnchorReport() {
   clearTimeout(anchorReportTimer);
-  // Without its scripts running, the page lacks the text they would write.
-  if (!state.meta.scripted || state.meta.scriptsOff) return;
+  if (!state.meta.scripted) return;
   const modifiedAt = lastDocModifiedAt;
   anchorReportTimer = setTimeout(() => reportAnchorStatus(modifiedAt), ANCHOR_REPORT_DELAY_MS);
 }
 
 async function reportAnchorStatus(modifiedAt) {
-  const doc = frameDocument();
-  if (!doc || modifiedAt !== lastDocModifiedAt) return;
-  const fullText = collectText(doc.body);
+  const fullText = await callPage('text');
+  if (typeof fullText !== 'string' || modifiedAt !== lastDocModifiedAt) return;
   const stale = [];
   const live = [];
   for (const c of state.comments) {
@@ -2558,57 +2325,25 @@ async function reportAnchorStatus(modifiedAt) {
   } catch {}
 }
 
-function collectText(root) {
-  let out = '';
-  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, null);
-  let n;
-  while ((n = walker.nextNode())) out += n.nodeValue;
-  return out;
-}
+let highlightRun = 0;
 
-function clearHighlights() {
-  const doc = frame.contentDocument;
-  if (!doc || !doc.body) return;
-  const spans = Array.from(doc.querySelectorAll('.hc-highlight'));
-  for (const span of spans) {
-    const parent = span.parentNode;
-    while (span.firstChild) parent.insertBefore(span.firstChild, span);
-    parent.removeChild(span);
-  }
-  doc.querySelectorAll('.hc-nearest').forEach((el) => el.remove());
-  doc.body.normalize();
-}
-
-function renderHighlights() {
+async function renderHighlights() {
   if (isImageDoc()) return renderImageHighlights();
   if (isPdfDoc()) return renderPdfHighlights();
   if (isVideoDoc()) return;
-  const doc = frame.contentDocument;
-  if (!doc || !doc.body) return;
-  clearHighlights();
-  doc.querySelectorAll('.hc-image-region').forEach((el) => el.remove());
+  const run = ++highlightRun;
+  const fullText = await callPage('text');
+  if (typeof fullText !== 'string' || run !== highlightRun) return;
   const hideResolved = hideResolvedToggle.checked;
-  const fullText = collectText(doc.body);
-  const resolved = [];
-  const nearestMarkers = [];
+  const highlights = [];
+  const markers = [];
+  const regions = [];
+  const before = state.comments.map((c) => c._anchorOrphaned);
   for (const c of state.comments) {
     if (hideResolved && c.resolved) continue;
     if (isRegionAnchor(c.anchor)) {
-      const image = inlineImageForAnchor(doc, c.anchor);
-      c._anchorOrphaned = !image;
-      if (!image) continue;
-      const el = doc.createElement('div');
-      el.className =
-        'hc-image-region' +
-        (c.resolved ? ' hc-resolved' : '') +
-        (c.id === state.activeCommentId ? ' hc-active' : '');
-      el.dataset.commentId = c.id;
-      positionInlineRegion(el, image, c.anchor);
-      el.addEventListener('click', (e) => {
-        e.stopPropagation();
-        setActiveComment(c.id, { scrollSidebar: true });
-      });
-      doc.body.appendChild(el);
+      const { x, y, w, h, imageSrc = '', imageIndex, imageOccurrence } = c.anchor;
+      regions.push({ id: c.id, resolved: !!c.resolved, anchor: { x, y, w, h, imageSrc, imageIndex, imageOccurrence } });
       continue;
     }
     // On a page with scripts the server can't see all the text, so the
@@ -2617,92 +2352,17 @@ function renderHighlights() {
     c._anchorOrphaned = !r;
     const nearest = r ? null : AnchorResolver.nearestPosition(fullText, c.anchor);
     c._nearestIdx = nearest ? nearest.startIdx : undefined;
-    if (nearest) nearestMarkers.push({ comment: c, startIdx: nearest.startIdx });
-    if (!r) continue;
-    resolved.push({ comment: c, startIdx: r.startIdx, length: r.length });
+    if (nearest) markers.push({ id: c.id, resolved: !!c.resolved, startIdx: nearest.startIdx, quote: truncate(c.anchor.quote || '', 140) });
+    if (r) highlights.push({ id: c.id, resolved: !!c.resolved, startIdx: r.startIdx, length: r.length });
   }
-  resolved.sort((a, b) => a.startIdx - b.startIdx);
-  for (const r of resolved) {
-    applyHighlight(doc.body, r.comment, r.startIdx, r.length);
+  const result = await callPage('paint', { highlights, markers, regions, active: state.activeCommentId, link: linkTarget });
+  if (run !== highlightRun) return;
+  const missing = result && Array.isArray(result.missingRegions) ? result.missingRegions : [];
+  for (const r of regions) {
+    const c = state.comments.find((candidate) => candidate.id === r.id);
+    if (c) c._anchorOrphaned = missing.includes(r.id);
   }
-  // Markers add no text, so the offsets above stay valid while inserting them.
-  for (const m of nearestMarkers) insertNearestMarker(doc.body, m.comment, m.startIdx);
-  paintLinkTarget();
-}
-
-// A comment whose text was removed gets a small marker where that text most
-// likely was, so readers can still see roughly what it was about.
-function insertNearestMarker(root, comment, idx) {
-  const doc = root.ownerDocument;
-  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, null);
-  let total = 0;
-  let target = null;
-  let offset = 0;
-  let n;
-  while ((n = walker.nextNode())) {
-    const end = total + n.nodeValue.length;
-    target = n;
-    offset = Math.min(n.nodeValue.length, Math.max(0, idx - total));
-    if (idx < end) break;
-    total = end;
-  }
-  const marker = doc.createElement('span');
-  marker.className = 'hc-nearest' + (comment.resolved ? ' hc-resolved' : '');
-  marker.dataset.commentId = comment.id;
-  marker.title = `Commented text was removed: “${truncate(comment.anchor.quote || '', 140)}”`;
-  if (!target) return root.appendChild(marker);
-  // Text inside SVG, scripts, or form fields can't host an HTML element;
-  // put the marker just before that element instead.
-  const host = target.parentNode.closest('svg, script, style, textarea, title');
-  if (host) return host.parentNode.insertBefore(marker, host);
-  target.parentNode.insertBefore(marker, offset ? target.splitText(offset) : target);
-}
-
-function applyHighlight(root, comment, startIdx, length) {
-  const endIdx = startIdx + length;
-  const wraps = [];
-  let total = 0;
-  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, null);
-  const nodes = [];
-  let n;
-  while ((n = walker.nextNode())) nodes.push(n);
-  for (const node of nodes) {
-    const nodeStart = total;
-    const nodeEnd = total + node.nodeValue.length;
-    total = nodeEnd;
-    if (nodeEnd <= startIdx || nodeStart >= endIdx) continue;
-    const s = Math.max(0, startIdx - nodeStart);
-    const e = Math.min(node.nodeValue.length, endIdx - nodeStart);
-    if (s >= e) continue;
-    wraps.push({ node, start: s, end: e });
-  }
-  for (const w of wraps) {
-    wrapTextNodeRange(w.node, w.start, w.end, comment);
-  }
-}
-
-const SVG_NS = 'http://www.w3.org/2000/svg';
-
-function wrapTextNodeRange(node, start, end, comment) {
-  const doc = node.ownerDocument;
-  const text = node.nodeValue;
-  const before = text.slice(0, start);
-  const middle = text.slice(start, end);
-  const after = text.slice(end);
-  // Inside inline SVG an HTML <span> is foreign content the SVG renderer
-  // won't draw, which makes the wrapped text vanish — use a <tspan> there.
-  const inSvgText = node.parentNode.namespaceURI === SVG_NS;
-  const span = inSvgText ? doc.createElementNS(SVG_NS, 'tspan') : doc.createElement('span');
-  // setAttribute, not .className — on SVG elements className is a read-only
-  // SVGAnimatedString and plain assignment is silently ignored.
-  span.setAttribute('class', 'hc-highlight' + (comment.resolved ? ' hc-resolved' : ''));
-  span.dataset.commentId = comment.id;
-  span.textContent = middle;
-  const parent = node.parentNode;
-  if (before) parent.insertBefore(doc.createTextNode(before), node);
-  parent.insertBefore(span, node);
-  if (after) parent.insertBefore(doc.createTextNode(after), node);
-  parent.removeChild(node);
+  if (state.comments.some((c, i) => c._anchorOrphaned !== before[i])) renderSidebar();
 }
 
 function renderSidebar() {
@@ -2941,21 +2601,7 @@ function setActiveComment(commentId, opts = {}) {
       }
     }
   }
-  const doc = frame.contentDocument;
-  if (doc && !isImageDoc() && !isPdfDoc() && !isVideoDoc()) {
-    doc.querySelectorAll('.hc-highlight.hc-active, .hc-nearest.hc-active, .hc-image-region.hc-active').forEach((el) => el.classList.remove('hc-active'));
-    if (commentId) {
-      const target = doc.querySelector(`.hc-highlight[data-comment-id="${commentId}"], .hc-nearest[data-comment-id="${commentId}"], .hc-image-region[data-comment-id="${commentId}"]`);
-      if (target) {
-        target.classList.add('hc-active');
-        if (opts.scrollFrame) {
-          const comment = state.comments.find((candidate) => candidate.id === commentId);
-          const image = comment && isRegionAnchor(comment.anchor) && inlineImageForAnchor(doc, comment.anchor);
-          (image || target).scrollIntoView({ behavior: 'smooth', block: 'center' });
-        }
-      }
-    }
-  }
+  callPage('setActive', { id: commentId || null, scroll: !!opts.scrollFrame });
   commentsList.querySelectorAll('.thread.active').forEach((el) => el.classList.remove('active'));
   if (commentId) {
     const el = commentsList.querySelector(`[data-thread-id="${commentId}"]`);

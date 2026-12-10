@@ -34,8 +34,9 @@ Environment:
                         email in TRUST_IDENTITY_HEADER, except GET /health (default: 0)
   COMMENT_TEXT_EDITS    Set to off to reject comment PATCH bodies that are not exactly
                         one of resolve/reopen, restore, or reattach (default: on)
-  PAGE_SCRIPTS          Set to on to let served pages run their scripts as whoever
-                        views them; only where every uploader is trusted (default: off)
+  PAGE_SCRIPTS          Set to on to run pages' scripts on the app's origin, as whoever
+                        views them; only where every uploader is trusted (default: off,
+                        scripts run in a sandbox with no origin)
   LOG_MODE              Set to counts to log only fixed codes and counts, never a
                         body, path, query, identity or stack (default: unset)
   PORT                  Listen port (default: 4747)
@@ -187,6 +188,7 @@ const COMMENT_TEXT_EDITS = envChoice('COMMENT_TEXT_EDITS', { '': true, on: true,
 // page can't act as its viewer, even when opened directly rather than in the
 // viewer. allow-same-origin stays so the viewer can still reach into the page
 // and the page's own images and CSS still load with the viewer's sign-in.
+// The viewer runs a page's scripts only in the frame below, with no origin.
 const PAGE_SCRIPTS = envChoice('PAGE_SCRIPTS', { '': false, off: false, on: true }, 'invalid_page_scripts');
 // allow-modals lets the viewer's Export to PDF call print() on the page.
 const PAGE_CSP = 'sandbox allow-same-origin allow-popups allow-popups-to-escape-sandbox allow-modals';
@@ -195,6 +197,25 @@ const PAGE_CSP = 'sandbox allow-same-origin allow-popups allow-popups-to-escape-
 // doesn't run a document's scripts on the app's origin anyway.
 function sandboxPage(res, rel) {
   if (!PAGE_SCRIPTS && fileKind(rel) !== 'pdf') res.set('Content-Security-Policy', PAGE_CSP);
+}
+
+// The viewer frames a page with scripts as /raw/<page>?hc-frame=<key>, where
+// its scripts run in a sandbox with no origin: they can't reach the API with
+// the reader's sign-in, the viewer, or other pages. The page agent is inlined,
+// since a page with no origin can't load it with the reader's cookies.
+const FRAME_CSP = 'sandbox allow-scripts allow-popups allow-popups-to-escape-sandbox allow-modals';
+const FRAME_AGENT = (() => {
+  const code = ['doc-anchors.js', 'page-agent.js'].map((name) => fs.readFileSync(path.join(__dirname, 'public', name), 'utf8')).join('\n');
+  if (/<\/script/i.test(code)) throw new Error('page agent must not contain </script');
+  return `<script>${code}\nPageAgent.connect();</script>`;
+})();
+
+function framedPage(html) {
+  // After the doctype, which may follow comments, so the page keeps its
+  // rendering mode.
+  const m = /<!doctype[^>]{0,200}>/i.exec(html.slice(0, 4096));
+  const at = m ? m.index + m[0].length : 0;
+  return html.slice(0, at) + FRAME_AGENT + html.slice(at);
 }
 
 const errorCounts = new Map();
@@ -360,12 +381,15 @@ if (REQUIRE_IDENTITY) {
     next();
   });
 }
-// Changes come only from this app's own pages and from clients that aren't
-// browsers (the CLI and agents send no Sec-Fetch-Site). A browser marks a
-// request from another site, or from a sandboxed page with no origin, so a
-// form or script elsewhere can't make a change as the person viewing it.
+// Changes, and any API call, come only from this app's own pages and from
+// clients that aren't browsers (the CLI and agents send no Sec-Fetch-Site). A
+// browser marks a request from another site, or from a sandboxed page with no
+// origin, so a form or script elsewhere, including a page's own scripts, can't
+// act as the person viewing it. Reads outside the API stay open so pages can
+// load their images and CSS.
+const API_PREFIX = `${BASE_PATH}/api/`;
 app.use((req, res, next) => {
-  if (req.method === 'GET' || req.method === 'HEAD') return next();
+  if ((req.method === 'GET' || req.method === 'HEAD') && !req.path.startsWith(API_PREFIX)) return next();
   const site = req.get('Sec-Fetch-Site');
   if (site === 'cross-site' || site === 'same-site' || req.get('Origin') === 'null') {
     return res.status(403).json({ error: 'cross_site_request' });
@@ -1556,7 +1580,7 @@ router.get('/api/file', (req, res) => {
     mutations: ownerOnly(p) ? 'owner' : 'everyone',
     editable: UPLOADS_ENABLED && ['html', 'markdown'].includes(f.kind) && canMutateRel(f.rel, identityFor(req)),
     scripted: isScripted(f) || undefined,
-    scriptsOff: (!PAGE_SCRIPTS && isScripted(f)) || undefined,
+    sandboxed: (!PAGE_SCRIPTS && isScripted(f)) || undefined,
     comments: activeComments(data),
   });
 });
@@ -2091,7 +2115,55 @@ function publishFile(req, res, target, body, source) {
     modifiedAt,
     source,
     previousVersion: version ? version.id : null,
+    ...sandboxedFilesWarning(target, body),
   };
+}
+
+// A page with scripts runs with no origin, so behind a sign-in proxy that
+// uses cookies, files it loads from this site arrive without the sign-in and
+// fail. Tell the publisher which ones, while they can still inline them.
+function sandboxedFilesWarning(target, body) {
+  if (PAGE_SCRIPTS || fileKind(target.rel) !== 'html') return {};
+  const html = body.toString('utf8');
+  if (!/<script\b/i.test(html)) return {};
+  const files = siteFilesLoaded(html);
+  if (!files.length) return {};
+  return {
+    localFiles: files,
+    warning: 'This page has scripts, so it runs sealed off from the reader\'s sign-in. Behind a sign-in proxy that uses cookies, files it loads from this site will not load. Put them inside the page: inline the CSS and JavaScript, and use inline SVG or data: URLs for images. Libraries from public CDNs are fine.',
+  };
+}
+
+const LOADING_TAG = /<(?:script|img|link|source|video|audio|iframe|embed|object|input)\b/gi;
+const LOAD_ATTR = /\s(?:src|href|data|poster)\s*=\s*/gi;
+const UNQUOTED = /[^\s>]*/y;
+
+// URLs on this site that a page's tags load, at most 10. Each tag and each
+// attribute value is read once, so the scan stays linear in the page size.
+function siteFilesLoaded(html) {
+  const files = new Set();
+  LOADING_TAG.lastIndex = 0;
+  let m;
+  while (files.size < 10 && (m = LOADING_TAG.exec(html))) {
+    const end = html.indexOf('>', m.index);
+    if (end === -1) break;
+    const tag = html.slice(m.index, end);
+    LOADING_TAG.lastIndex = end + 1;
+    if (/^<input\b/i.test(tag) && !/\stype\s*=\s*["']?image/i.test(tag)) continue;
+    LOAD_ATTR.lastIndex = 0;
+    while (LOAD_ATTR.exec(tag)) {
+      let from = LOAD_ATTR.lastIndex;
+      const quote = tag[from] === '"' || tag[from] === "'" ? tag[from++] : null;
+      UNQUOTED.lastIndex = from;
+      const to = quote ? tag.indexOf(quote, from) : from + UNQUOTED.exec(tag)[0].length;
+      if (to === -1) break;
+      LOAD_ATTR.lastIndex = to + 1;
+      const url = tag.slice(from, to).trim();
+      // Another scheme (https:, data:), another host (//cdn), or a fragment.
+      if (url && !/^(?:[a-z][a-z0-9+.-]*:|\/\/|#)/i.test(url)) files.add(url);
+    }
+  }
+  return [...files];
 }
 
 // Versions a file's uploads replaced, newest first, with the last recorded
@@ -2320,6 +2392,11 @@ router.get(/^\/raw\/(.+)$/, (req, res, next) => {
     res.set('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
     res.set('Pragma', 'no-cache');
     res.set('Expires', '0');
+  }
+  if (req.query['hc-frame'] !== undefined && !PAGE_SCRIPTS && isScripted({ kind: fileKind(f.rel), abs: f.abs })) {
+    res.set('Content-Security-Policy', FRAME_CSP);
+    res.set('Cache-Control', 'no-store');
+    return res.type('text/html; charset=utf-8').send(framedPage(fs.readFileSync(f.abs, 'utf8')));
   }
   // Every file, not just doc kinds: an .xml or .xhtml asset runs script too.
   sandboxPage(res, f.rel);

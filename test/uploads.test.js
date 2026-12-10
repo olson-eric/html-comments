@@ -581,7 +581,7 @@ test('uploads work under BASE_PATH', async (t) => {
   assert.strictEqual(fs.existsSync(path.join(ROOT, 'prefixed.html')), true);
 });
 
-test('served pages cannot run scripts or make changes as their viewer', async (t) => {
+test('served pages cannot run scripts as their viewer or make changes', async (t) => {
   const server = app.listen(0, '127.0.0.1');
   await once(server, 'listening');
   const base = `http://127.0.0.1:${server.address().port}`;
@@ -608,9 +608,31 @@ test('served pages cannot run scripts or make changes as their viewer', async (t
   // Browsers refuse to show a PDF in a sandbox.
   assert.strictEqual(await csp('/raw/csp/paper.pdf'), null);
 
+  // The viewer frames a page with scripts where they run with no origin, and
+  // the page agent comes inline, after the doctype so the page keeps its mode.
   const meta = await (await fetch(`${base}/api/file?path=csp/evil`)).json();
-  assert.strictEqual(meta.scriptsOff, true);
-  assert.strictEqual((await (await fetch(`${base}/api/file?path=csp/notes`)).json()).scriptsOff, undefined);
+  assert.strictEqual(meta.sandboxed, true);
+  assert.strictEqual((await (await fetch(`${base}/api/file?path=csp/notes`)).json()).sandboxed, undefined);
+  await put('csp/app.html', '<!-- built --><!DOCTYPE html><title>App</title><script>go()</script>');
+  const framed = await fetch(`${base}/raw/csp/app.html?hc-frame=abc`);
+  assert.strictEqual(framed.headers.get('content-security-policy'), 'sandbox allow-scripts allow-popups allow-popups-to-escape-sandbox allow-modals');
+  const html = await framed.text();
+  assert.match(html, /^<!-- built --><!DOCTYPE html><script>[\s\S]*PageAgent\.connect\(\);<\/script><title>App<\/title><script>go\(\)<\/script>$/);
+  // Publishing a page with scripts that loads files from this site warns,
+  // since behind a cookie sign-in proxy those files won't load in the sandbox.
+  const loads = '<link rel="stylesheet" href="app.css"><img src=logo.png><a href="other.html">x</a>';
+  const warned = await (await put('csp/site.html', `${loads}<script src="https://cdn.example/react.js"></script><script>go()</script>`)).json();
+  assert.deepStrictEqual(warned.localFiles, ['app.css', 'logo.png']);
+  assert.match(warned.warning, /sign-in proxy that uses cookies/);
+  assert.strictEqual((await (await put('csp/static.html', loads)).json()).warning, undefined);
+  assert.strictEqual((await (await put('csp/cdn.html', '<script src="https://cdn.example/react.js"></script>')).json()).warning, undefined);
+
+  // A page without scripts, or any other file, is never given scripts.
+  assert.strictEqual(await csp('/raw/csp/pic.svg?hc-frame=abc'), sandboxed);
+  await put('csp/plain.html', '<p>Plain</p>');
+  const plain = await fetch(`${base}/raw/csp/plain.html?hc-frame=abc`);
+  assert.strictEqual(plain.headers.get('content-security-policy'), sandboxed);
+  assert.strictEqual(await plain.text(), '<p>Plain</p>');
 
   // A change requested by another site, or by a sandboxed page with no
   // origin, is refused before it is read; the app's own pages and clients
@@ -628,8 +650,14 @@ test('served pages cannot run scripts or make changes as their viewer', async (t
   }
   assert.strictEqual((await comment({ 'Sec-Fetch-Site': 'same-origin', Origin: base })).status, 200);
   assert.strictEqual((await comment({})).status, 200);
-  // Reads aren't changes, so a page's images and links keep loading.
+  // Pages' images and CSS keep loading from anywhere, but the API answers
+  // only the app's own pages, so a page's scripts can't read or poll it.
   assert.strictEqual((await fetch(`${base}/raw/csp/pic.svg`, { headers: { 'Sec-Fetch-Site': 'cross-site' } })).status, 200);
+  for (const headers of [{ 'Sec-Fetch-Site': 'cross-site' }, { Origin: 'null' }]) {
+    assert.strictEqual((await fetch(`${base}/api/file/html?path=csp/notes`, { headers })).status, 403);
+    assert.strictEqual((await fetch(`${base}/api/agent/queue`, { headers })).status, 403);
+  }
+  assert.strictEqual((await fetch(`${base}/api/file/html?path=csp/notes`, { headers: { 'Sec-Fetch-Site': 'same-origin' } })).status, 200);
   assert.strictEqual((await comments('csp/notes')).length, 2);
 
   async function comments(doc) {
@@ -658,7 +686,11 @@ test('PAGE_SCRIPTS=on serves pages without the sandbox', async (t) => {
   assert.strictEqual(res.headers.get('content-security-policy'), null);
   const meta = await (await fetch(`http://127.0.0.1:${port}/api/file?path=trusted/chart`)).json();
   assert.strictEqual(meta.scripted, true);
-  assert.strictEqual(meta.scriptsOff, undefined);
+  assert.strictEqual(meta.sandboxed, undefined);
+  // Scripts already run on the app's origin, so there's no sandbox to frame.
+  const framed = await fetch(`http://127.0.0.1:${port}/raw/trusted/chart.html?hc-frame=abc`);
+  assert.strictEqual(framed.headers.get('content-security-policy'), null);
+  assert.doesNotMatch(await framed.text(), /PageAgent/);
 });
 
 test('HOME_SLUG_SEPARATOR=- joins home folder words with hyphens', async (t) => {

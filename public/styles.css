@@ -541,20 +541,10 @@ button.crumb-dir:hover { background: var(--row-hover); }
   grid-template-columns: 1fr 360px;
   min-height: 0;
 }
-.page-pane { position: relative; min-height: 0; background: var(--surface); display: flex; flex-direction: column; }
-.scripts-off-notice {
-  margin: 0;
-  padding: 0.4rem 0.8rem;
-  border-bottom: 1px solid var(--border);
-  background: var(--row-hover);
-  color: var(--muted);
-  font-size: 0.8rem;
-}
-.scripts-off-notice[hidden] { display: none; }
+.page-pane { position: relative; min-height: 0; background: var(--surface); }
 #page-frame {
   width: 100%;
-  flex: 1;
-  min-height: 0;
+  height: 100%;
   border: none;
   background: white;
 }
