@@ -524,6 +524,7 @@ uploadGo.addEventListener('click', async () => {
   }
 
   const failures = [];
+  const warnings = [];
   let done = 0;
   for (const pending of pendingFiles) {
     const name = pending.name.trim();
@@ -537,6 +538,9 @@ uploadGo.addEventListener('click', async () => {
       if (!res.ok) {
         const err = await res.json().catch(() => ({}));
         failures.push(`${name}: ${err.error || res.status}`);
+      } else {
+        const out = await res.json().catch(() => ({}));
+        if (out.warning) warnings.push(`${name} loads ${out.localFiles.join(', ')}. ${out.warning}`);
       }
     } catch (e) {
       failures.push(`${name}: ${e.message}`);
@@ -545,6 +549,10 @@ uploadGo.addEventListener('click', async () => {
   uploadGo.disabled = false;
   if (failures.length) {
     setUploadStatus(`Failed — ${failures.join('; ')}`);
+  } else if (warnings.length) {
+    // Published, but keep the dialog open so the warning is read.
+    setUploadStatus(`Uploaded. ${warnings.join(' ')}`);
+    loadTree();
   } else {
     uploadDialog.close();
     loadTree();
