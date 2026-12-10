@@ -57,7 +57,7 @@ delete process.env.REQUIRE_IDENTITY;
 const { renderMarkdown, safeUrl } = require('../public/markdown.js');
 const { resolveAnchor, nearestPosition } = require('../public/anchor-resolver.js');
 const { parseFragment } = require('../public/doc-anchors.js');
-const { app, resolveFile } = require('../server.js');
+const { app, resolveFile, extractTitle, extractMarkdownTitle, htmlBodyText } = require('../server.js');
 
 // ----- Markdown -----
 
@@ -126,6 +126,42 @@ test('safeUrl keeps safe URLs and blocks every other scheme a browser would see'
     }
     assert.ok(['http:', 'https:', 'mailto:'].includes(protocol), `safeUrl -> ${protocol} ${seedNote(url)}`);
     assert.ok(out === url || out === '#', seedNote(url));
+  }
+});
+
+// ----- Titles and page text -----
+
+// These helpers replaced regexes that took quadratic or cubic time on unclosed
+// markup, and must return what those regexes returned. The inputs leave out
+// "&", so entity decoding, which did not change, cannot hide a difference.
+const OLD = {
+  title: (html) => /<title[^>]*>([^<]+)<\/title>/i.exec(html)?.[1].trim() ?? null,
+  markdownTitle: (md) => /^#{1,6}\s+(.+?)\s*#*\s*$/m.exec(md)?.[1].trim() ?? null,
+  bodyText: (html) => {
+    const body = /<body\b[^>]*>([\s\S]*?)<\/body\s*>/i.exec(html);
+    const source = body ? body[1] : html.replace(/<head\b[^>]*>[\s\S]*?<\/head\s*>/gi, '');
+    // Same as .replace(re, ''), since the pattern never matches empty. This
+    // only builds expected values and never sanitizes HTML, which CodeQL
+    // assumes of a tag-stripping replace.
+    return source.split(/<!--[\s\S]*?-->|<![^>]*>|<[^>]*>/).join('');
+  },
+};
+const HTML_TOKENS = [
+  '<', '>', '<!--', '-->', '-', '!', '<!', '<body', '<BODY', '<bodyx', '</body', '</BoDy', '<head', '<HEAD', '<header',
+  '</head', '</head ', '<title', '<TITLE', '</title>', '</TITLE>', '</title', '<p>', '</p>', ' ', '\n', '\t', 'a', 'b', '"', '/',
+];
+const HEADING_TOKENS = [
+  '#', '# ', '## ', '####### ', '#a', ' #', '\n#', ' ', '  ', '\t', '\n', '\r', '\r\n', '\u2028', '\u2029', '\u00a0', '\ufeff', '\v',
+  'a', 'b', '- ',
+];
+
+test('title and page text helpers return what the regexes they replaced did', () => {
+  for (let i = 0; i < 10000; i++) {
+    const html = tokens(HTML_TOKENS, 30);
+    assert.equal(extractTitle(html), OLD.title(html), seedNote(html));
+    assert.equal(htmlBodyText(html), OLD.bodyText(html), seedNote(html));
+    const md = tokens(HEADING_TOKENS, 30);
+    assert.equal(extractMarkdownTitle(md), OLD.markdownTitle(md), seedNote(md));
   }
 });
 

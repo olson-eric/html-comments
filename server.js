@@ -655,11 +655,62 @@ function decodeHtmlEntities(text) {
 // Mirrors collectText(document.body) in the viewer for server-rendered HTML:
 // keep text-node boundaries concatenated, discard markup/comments, and decode
 // character references. The body slice also excludes title/style text in head.
+//
+// This used to be three regexes. On an unclosed tag each one rescanned the rest
+// of the page from every "<", so a 300 KB upload of "<" blocked the server for
+// 30 s. The scans below give the same result, and each search starts where the
+// last one stopped.
 function htmlBodyText(html) {
-  const body = /<body\b[^>]*>([\s\S]*?)<\/body\s*>/i.exec(html);
-  let source = body ? body[1] : html.replace(/<head\b[^>]*>[\s\S]*?<\/head\s*>/gi, '');
-  source = source.replace(/<!--[\s\S]*?-->|<![^>]*>|<[^>]*>/g, '');
-  return decodeHtmlEntities(source);
+  const body = findElement(html, 'body', 0);
+  let source;
+  if (body) {
+    source = html.slice(body.innerStart, body.innerEnd);
+  } else {
+    source = '';
+    let pos = 0;
+    for (let head; (head = findElement(html, 'head', pos)); pos = head.end) source += html.slice(pos, head.start);
+    source += html.slice(pos);
+  }
+  return decodeHtmlEntities(stripTags(source));
+}
+
+// The first match of /<name\b[^>]*>([\s\S]*?)<\/name\s*>/i at or after from.
+// When the first <name has no ">" or no closing tag after it, no later one
+// does either, so one try is enough.
+function findElement(html, name, from) {
+  const open = new RegExp(`<${name}\\b`, 'gi');
+  open.lastIndex = from;
+  const start = open.exec(html)?.index;
+  if (start === undefined) return null;
+  const gt = html.indexOf('>', start + name.length + 1);
+  if (gt === -1) return null;
+  const close = new RegExp(`<\\/${name}\\s*>`, 'gi');
+  close.lastIndex = gt + 1;
+  const end = close.exec(html);
+  return end && { start, innerStart: gt + 1, innerEnd: end.index, end: end.index + end[0].length };
+}
+
+// Same as s.replace(/<!--[\s\S]*?-->|<![^>]*>|<[^>]*>/g, ''). A found "-->"
+// is reused while it lies ahead, and a missing one is looked for only once.
+function stripTags(s) {
+  let out = '';
+  let pos = 0;
+  let commentEnd = 0;
+  for (let lt = s.indexOf('<', pos); lt !== -1; lt = s.indexOf('<', pos)) {
+    if (s.startsWith('<!--', lt) && commentEnd !== -1) {
+      if (commentEnd < lt + 4) commentEnd = s.indexOf('-->', lt + 4);
+      if (commentEnd !== -1) {
+        out += s.slice(pos, lt);
+        pos = commentEnd + 3;
+        continue;
+      }
+    }
+    const gt = s.indexOf('>', lt + 1);
+    if (gt === -1) break;
+    out += s.slice(pos, lt);
+    pos = gt + 1;
+  }
+  return out + s.slice(pos);
 }
 
 function renderedTextForFile(f) {
@@ -1017,14 +1068,43 @@ function migrateAgentJobs(oldRel, newRel) {
   if (changed) writeAgentQueue(jobs);
 }
 
+// Same as /<title[^>]*>([^<]+)<\/title>/i.exec(html)[1].trim(), which
+// rescanned the rest of the page from every unclosed "<title". The next ">"
+// and "<" are reused while they lie ahead.
 function extractTitle(html) {
-  const m = /<title[^>]*>([^<]+)<\/title>/i.exec(html);
-  return m ? m[1].trim() : null;
+  const open = /<title/gi;
+  const close = /<\/title>/iy;
+  let gt = -1;
+  let lt = -1;
+  for (let m; (m = open.exec(html)); ) {
+    if (gt < m.index + 6) gt = html.indexOf('>', m.index + 6);
+    if (gt === -1) return null;
+    if (lt <= gt) lt = html.indexOf('<', gt + 1);
+    if (lt === -1) return null;
+    close.lastIndex = lt;
+    if (lt > gt + 1 && close.test(html)) return html.slice(gt + 1, lt).trim();
+  }
+  return null;
 }
 
+// Same as /^#{1,6}\s+(.+?)\s*#*\s*$/m.exec(md)[1].trim(). That regex took
+// cubic time on a long heading line: one 4 KB file blocked the server for 25 s.
 function extractMarkdownTitle(md) {
-  const m = /^#{1,6}\s+(.+?)\s*#*\s*$/m.exec(md);
-  return m ? m[1].trim() : null;
+  const heading = /^(#{1,6})\s+/m.exec(md);
+  if (!heading) return null;
+  const start = heading.index + heading[0].length;
+  if (start === md.length) {
+    // Only white space follows. The regex gave one space or tab back to (.+?),
+    // which trims to an empty title; line breaks it could not give back.
+    return /[^\n\r\u2028\u2029]/.test(md.slice(heading.index + heading[1].length + 1)) ? '' : null;
+  }
+  const lineEnd = md.slice(start).search(/[\n\r\u2028\u2029]/);
+  const line = lineEnd === -1 ? md.slice(start) : md.slice(start, start + lineEnd);
+  // Drop the closing hashes and the white space around them. When nothing is
+  // left, the lazy (.+?) still took the line's first character.
+  let end = line.trimEnd().length;
+  while (end > 0 && line[end - 1] === '#') end--;
+  return (line.slice(0, end).trimEnd() || line[0]).trim();
 }
 
 function fileTitle(f) {
@@ -2330,4 +2410,6 @@ if (require.main === module) {
   });
 }
 
-module.exports = { app, resolveFile, docPathFor, BASE_PATH, flushErrorCounts };
+module.exports = {
+  app, resolveFile, docPathFor, BASE_PATH, flushErrorCounts, extractTitle, extractMarkdownTitle, htmlBodyText,
+};

@@ -40,9 +40,39 @@
     return url;
   }
 
-  const UL_ITEM = /^[-*]\s+(.*)$/;
-  const OL_ITEM = /^(\d+)\.\s+(.*)$/;
+  // (?=(X))\1 matches X without backtracking into it. A plain \s+ before (.*)$
+  // retried every split of a long run of spaces when a \r followed it, which
+  // took quadratic time.
+  const UL_ITEM = /^[-*](?=(\s+))\1(.*)$/;
+  const OL_ITEM = /^(\d+)\.(?=(\s+))\2(.*)$/;
   const HR = /^(\*{3,}|-{3,}|_{3,})\s*$/;
+
+  // Same as s.replace(/<open>\[([^\]]{min,})\]\(([^)\s]+)\)/g, (_, text, url) => fn(text, url)),
+  // with open "!" for images or "" for links. That regex rescanned the rest of
+  // the block from every unclosed "[", which took quadratic time. The next "]"
+  // and the next ")" or space are reused while they lie ahead.
+  function replaceLinks(s, open, min, fn) {
+    const stops = /[)\s]/g;
+    let out = '';
+    let pos = 0;
+    let close = -1;
+    let stop = -1;
+    for (let at = s.indexOf(open + '[', pos); at !== -1; at = s.indexOf(open + '[', at + 1)) {
+      const text = at + open.length + 1;
+      if (close < text) close = s.indexOf(']', text);
+      if (close === -1) break;
+      if (close - text < min || s[close + 1] !== '(') continue;
+      if (stop < close + 2) {
+        stops.lastIndex = close + 2;
+        stop = stops.exec(s)?.index ?? s.length;
+      }
+      if (s[stop] !== ')' || stop === close + 2) continue;
+      out += s.slice(pos, at) + fn(s.slice(text, close), s.slice(close + 2, stop));
+      pos = stop + 1;
+      at = stop;
+    }
+    return out + s.slice(pos);
+  }
 
   function renderMarkdown(src, opts) {
     if (src == null) return '';
@@ -54,7 +84,9 @@
     const slugger = opts && opts.headingIds && DocAnchors ? DocAnchors.createSlugger() : null;
 
     const codeBlocks = [];
-    text = text.replace(/```(\w*)\n?([\s\S]*?)```/g, (match, lang, code) => {
+    // The language is matched atomically (see UL_ITEM): backtracking through a
+    // long word after an unclosed fence took quadratic time.
+    text = text.replace(/```(?=(\w*))\1\n?([\s\S]*?)```/g, (match, lang, code) => {
       const idx = codeBlocks.push({ lang, code: code.replace(/\n$/, ''), newlines: match.split('\n').length - 1 }) - 1;
       return `\x00CB${idx}\x00`;
     });
@@ -89,10 +121,10 @@
       // close its src="" early and inject attributes such as onerror.
       const tags = [];
       const tag = (html) => `\x00T${tags.push(html) - 1}\x00`;
-      s = s.replace(/!\[([^\]]*)\]\(([^)\s]+)\)/g, (_, alt, url) => {
+      s = replaceLinks(s, '!', 0, (alt, url) => {
         return tag(`<img src="${safeUrl(url)}" alt="${alt}" loading="lazy">`);
       });
-      s = s.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_, txt, url) => {
+      s = replaceLinks(s, '', 1, (txt, url) => {
         return `${tag(`<a href="${safeUrl(url)}" target="_blank" rel="noopener noreferrer">`)}${txt}${tag('</a>')}`;
       });
       s = s.replace(/\*\*([^*]+?)\*\*/g, '<strong>$1</strong>');
@@ -142,7 +174,7 @@
           if (ordered && !items.length) start = parseInt(m[1], 10) || 1;
           // Continuation lines are dedented by the marker width ("- " = 2,
           // "12. " = 4) so nested structures parse at the right level.
-          items.push({ indent: ln.length - m[ordered ? 2 : 1].length, lines: [m[ordered ? 2 : 1]], start: i, last: i });
+          items.push({ indent: ln.length - m[ordered ? 3 : 2].length, lines: [m[ordered ? 3 : 2]], start: i, last: i });
           i++;
           continue;
         }
