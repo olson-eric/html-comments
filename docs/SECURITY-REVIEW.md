@@ -9,7 +9,7 @@ A small Node.js web server. It serves a directory of HTML, Markdown, JSON, PDF, 
 ## Trust model
 
 - **No built-in authentication.** Run it on a private network or behind an authenticating reverse proxy. With `TRUST_IDENTITY_HEADER` set, the proxy's identity header (for example `X-Forwarded-Email`) becomes the author of every write and the identity per-document sharing checks. The proxy must strip inbound copies of that header.
-- **Served HTML runs its scripts** in a sandboxed iframe (`allow-same-origin allow-scripts allow-popups allow-forms`) on the app's origin. Serve only content you trust, and enable uploads only where everyone who can reach the app is trusted. The app sets no Content-Security-Policy.
+- **Served HTML doesn't run its scripts.** Every response with document content carries `Content-Security-Policy: sandbox` without `allow-scripts` or `allow-forms`, including direct `/raw/` links; PDFs are exempt. `PAGE_SCRIPTS=on` turns this off, after which any page's scripts act as whoever views it, so set it only where every uploader is trusted. Changes requested from another site or a sandboxed page (`Sec-Fetch-Site: cross-site`/`same-site`, or `Origin: null`) get 403.
 - **Opt-in hardening** for sensitive deployments: `REQUIRE_IDENTITY=1` (reject any request without one valid identity), `COMMENT_TEXT_EDITS=off`, and `LOG_MODE=counts` (no request-derived data in logs). See [Hardening flags](../README.md#hardening-flags-opt-in).
 
 ## Network

@@ -581,6 +581,86 @@ test('uploads work under BASE_PATH', async (t) => {
   assert.strictEqual(fs.existsSync(path.join(ROOT, 'prefixed.html')), true);
 });
 
+test('served pages cannot run scripts or make changes as their viewer', async (t) => {
+  const server = app.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const base = `http://127.0.0.1:${server.address().port}`;
+  t.after(() => server.close());
+  const put = (rel, body) => fetch(`${base}/api/upload/${rel}`, { method: 'PUT', body });
+  const csp = async (url) => (await fetch(`${base}${url}`)).headers.get('content-security-policy');
+  const sandboxed = 'sandbox allow-same-origin allow-popups allow-popups-to-escape-sandbox allow-modals';
+
+  const page = '<p>Static</p><script>fetch("api/file/permissions")</script>';
+  assert.strictEqual((await put('csp/evil.html', page)).status, 200);
+  assert.strictEqual((await put('csp/evil.html', page + '<p>v2</p>')).status, 200);
+  await put('csp/pic.svg', '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>');
+  await put('csp/notes.md', '# Notes\n');
+  await put('csp/paper.pdf', '%PDF-1.4\n');
+  fs.writeFileSync(path.join(ROOT, 'csp', 'feed.xml'), '<x:script xmlns:x="http://www.w3.org/1999/xhtml">alert(1)</x:script>');
+
+  // Every route that hands a browser document content, and non-doc assets
+  // such as XML, which can run script when opened directly.
+  for (const url of ['/raw/csp/evil.html', '/raw/csp/pic.svg', '/raw/csp/feed.xml', '/api/file/html?path=csp/evil', '/render/csp/notes.md']) {
+    assert.strictEqual(await csp(url), sandboxed, url);
+  }
+  const versions = (await (await fetch(`${base}/api/file/versions?path=csp/evil`)).json()).versions;
+  assert.strictEqual(await csp(`/api/file/versions/${versions[0].id}/raw?path=csp/evil`), sandboxed);
+  // Browsers refuse to show a PDF in a sandbox.
+  assert.strictEqual(await csp('/raw/csp/paper.pdf'), null);
+
+  const meta = await (await fetch(`${base}/api/file?path=csp/evil`)).json();
+  assert.strictEqual(meta.scriptsOff, true);
+  assert.strictEqual((await (await fetch(`${base}/api/file?path=csp/notes`)).json()).scriptsOff, undefined);
+
+  // A change requested by another site, or by a sandboxed page with no
+  // origin, is refused before it is read; the app's own pages and clients
+  // that send neither header, like the CLI, still work.
+  const comment = (headers) =>
+    fetch(`${base}/api/file/comments?path=csp/notes`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...headers },
+      body: JSON.stringify({ anchor: { startIdx: 0, length: 5, quote: 'Notes' }, text: 'hi' }),
+    });
+  for (const headers of [{ 'Sec-Fetch-Site': 'cross-site' }, { 'Sec-Fetch-Site': 'same-site' }, { Origin: 'null' }]) {
+    const res = await comment(headers);
+    assert.strictEqual(res.status, 403, JSON.stringify(headers));
+    assert.deepStrictEqual(await res.json(), { error: 'cross_site_request' });
+  }
+  assert.strictEqual((await comment({ 'Sec-Fetch-Site': 'same-origin', Origin: base })).status, 200);
+  assert.strictEqual((await comment({})).status, 200);
+  // Reads aren't changes, so a page's images and links keep loading.
+  assert.strictEqual((await fetch(`${base}/raw/csp/pic.svg`, { headers: { 'Sec-Fetch-Site': 'cross-site' } })).status, 200);
+  assert.strictEqual((await comments('csp/notes')).length, 2);
+
+  async function comments(doc) {
+    return (await (await fetch(`${base}/api/file/comments?path=${doc}`)).json()).comments;
+  }
+});
+
+test('PAGE_SCRIPTS=on serves pages without the sandbox', async (t) => {
+  const port = 40000 + Math.floor(Math.random() * 10000);
+  const child = spawn(process.execPath, [path.join(__dirname, '..', 'server.js'), ROOT], {
+    env: { ...process.env, PAGE_SCRIPTS: 'on', PORT: String(port), HOST: '127.0.0.1' },
+    stdio: 'ignore',
+  });
+  t.after(() => child.kill());
+  fs.mkdirSync(path.join(ROOT, 'trusted'), { recursive: true });
+  fs.writeFileSync(path.join(ROOT, 'trusted', 'chart.html'), '<div id="c"></div><script>c.textContent = 1</script>');
+  let res;
+  for (let i = 0; i < 50 && !res; i++) {
+    try {
+      res = await fetch(`http://127.0.0.1:${port}/raw/trusted/chart.html`);
+    } catch {
+      await new Promise((r) => setTimeout(r, 100));
+    }
+  }
+  assert.strictEqual(res.status, 200);
+  assert.strictEqual(res.headers.get('content-security-policy'), null);
+  const meta = await (await fetch(`http://127.0.0.1:${port}/api/file?path=trusted/chart`)).json();
+  assert.strictEqual(meta.scripted, true);
+  assert.strictEqual(meta.scriptsOff, undefined);
+});
+
 test('HOME_SLUG_SEPARATOR=- joins home folder words with hyphens', async (t) => {
   const port = 40000 + Math.floor(Math.random() * 10000);
   const child = spawn(process.execPath, [path.join(__dirname, '..', 'server.js'), ROOT], {

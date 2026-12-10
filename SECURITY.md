@@ -14,7 +14,7 @@ Include the affected version or commit, how to reproduce the problem, and its im
 
 ## Threat model
 
-html-comments has no built-in authentication. It is meant to run on a private network or behind an authenticating proxy that sets a trusted identity header. HTML you serve runs its scripts in a sandboxed iframe on the app's origin, so serve only content you trust. The [Security notes](README.md#security-notes) and [Writable deployments and agent access](README.md#writable-deployments-and-agent-access) sections of the README describe the trust boundaries in detail. Problems that depend on deploying without that boundary, such as unauthenticated access on a public network, are expected behavior, not vulnerabilities.
+html-comments has no built-in authentication. It is meant to run on a private network or behind an authenticating proxy that sets a trusted identity header. Served HTML doesn't run its scripts unless the operator sets `PAGE_SCRIPTS=on`, and with it on, serve only content you trust. The [Security notes](README.md#security-notes) and [Writable deployments and agent access](README.md#writable-deployments-and-agent-access) sections of the README describe the trust boundaries in detail. Problems that depend on deploying without that boundary, such as unauthenticated access on a public network, are expected behavior, not vulnerabilities.
 
 ## Supply chain
 
