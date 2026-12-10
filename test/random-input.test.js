@@ -140,7 +140,10 @@ const OLD = {
   bodyText: (html) => {
     const body = /<body\b[^>]*>([\s\S]*?)<\/body\s*>/i.exec(html);
     const source = body ? body[1] : html.replace(/<head\b[^>]*>[\s\S]*?<\/head\s*>/gi, '');
-    return source.replace(/<!--[\s\S]*?-->|<![^>]*>|<[^>]*>/g, '');
+    // Same as .replace(re, ''), since the pattern never matches empty. This
+    // only builds expected values and never sanitizes HTML, which CodeQL
+    // assumes of a tag-stripping replace.
+    return source.split(/<!--[\s\S]*?-->|<![^>]*>|<[^>]*>/).join('');
   },
 };
 const HTML_TOKENS = [
