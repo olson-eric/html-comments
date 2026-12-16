@@ -28,6 +28,12 @@ Environment:
                         serves with no-store headers, e.g. index.html (default: none)
   TRUST_IDENTITY_HEADER Header carrying a verified identity from your auth proxy,
                         e.g. X-Forwarded-Email (default: unset, never trusted)
+  TRUST_DISPLAY_NAME_HEADER  Header carrying the signed-in person's display name,
+                        shown beside their identity, e.g. X-Forwarded-Name
+                        (default: unset, never trusted)
+  TRUST_AGENT_HEADER    Header your proxy sets on requests that used a bearer
+                        token, e.g. X-Akasa-Via: token, shown as "via token"
+                        (default: unset, never trusted)
   HOME_SLUG_SEPARATOR   _ or -: joins the words of a signed-in user's suggested
                         home folder, eric.olson@corp.com → eric_olson or eric-olson (default: _)
   REQUIRE_IDENTITY      Set to 1 to reject (401) every request without one valid
@@ -142,6 +148,13 @@ const NO_CACHE_PATHS = new Set(
 // client could spoof it. When set, the header value overrides client-supplied
 // author names on comments, replies, and uploads.
 const TRUST_IDENTITY_HEADER = String(process.env.TRUST_IDENTITY_HEADER || '').trim().toLowerCase();
+// Optional companions, read only on a request that has a verified identity
+// and only when configured, under the same rule: the proxy must strip inbound
+// copies. TRUST_DISPLAY_NAME_HEADER carries a readable name shown beside the
+// identity (authorName); TRUST_AGENT_HEADER marks requests the proxy saw use
+// a token rather than a browser session (via). Neither is ever an identity.
+const TRUST_DISPLAY_NAME_HEADER = String(process.env.TRUST_DISPLAY_NAME_HEADER || '').trim().toLowerCase();
+const TRUST_AGENT_HEADER = String(process.env.TRUST_AGENT_HEADER || '').trim().toLowerCase();
 
 // ----- Opt-in hardening flags -----
 // Each defaults to today's behavior. Values are parsed strictly: an
@@ -304,6 +317,74 @@ function authorFrom(req, bodyAuthor) {
   return (who || 'Anonymous').toString().slice(0, 80);
 }
 
+// ----- Attribution beside the identity -----
+// A display name, an agent label, and a proxy's token marker are untrusted
+// text shown next to the author, never compared, matched or used for access:
+// ownership, sharing, author-only checks and the agent queue use the identity
+// alone. Each is read only on a request with an identity, so nobody can tag
+// someone else's writes, and the viewer renders them as text.
+const DISPLAY_NAME_MAX = 80;
+const AGENT_LABEL_MAX = 40;
+// C0/C1 controls and the bidi overrides/isolates that can reorder what a
+// reader sees. One character class each, so every pass is linear.
+const UNSAFE_TEXT = /[\u0000-\u001f\u007f-\u009f\u200e\u200f\u202a-\u202e\u2066-\u2069]+/g;
+const LABEL_UNSAFE = /[^A-Za-z0-9 ._+-]+/g;
+
+function oneHeader(req, name) {
+  const values = req.headersDistinct[name];
+  return values?.length === 1 ? values[0] : null;
+}
+
+// Node reads header bytes as Latin-1; a proxy sending UTF-8 ("José") gets
+// its bytes decoded as UTF-8 when they are valid UTF-8.
+function headerText(raw) {
+  if (raw.length > DISPLAY_NAME_MAX * 4) return null;
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(Buffer.from(raw, 'latin1'));
+  } catch {
+    return raw;
+  }
+}
+
+function cleanDisplayName(raw) {
+  if (typeof raw !== 'string') return null;
+  const s = raw.replace(UNSAFE_TEXT, ' ').replace(/\s+/g, ' ').trim().slice(0, DISPLAY_NAME_MAX).trim();
+  return s || null;
+}
+
+// A short label such as "pi", "claude-code" or "codex 1.2".
+function cleanAgentLabel(raw) {
+  if (typeof raw !== 'string' || raw.length > 1000) return null;
+  const s = raw.replace(LABEL_UNSAFE, ' ').replace(/\s+/g, ' ').trim().slice(0, AGENT_LABEL_MAX).trim();
+  return s || null;
+}
+
+// { authorName, agent, via }, each only when present, to store beside author.
+// bodyAgent is the agent field of a comment or reply body; X-Agent-Name is
+// the header form. via comes only from TRUST_AGENT_HEADER.
+function attributionFor(req, bodyAgent) {
+  if (!identityFor(req)) return {};
+  const out = {};
+  if (TRUST_DISPLAY_NAME_HEADER) {
+    const raw = oneHeader(req, TRUST_DISPLAY_NAME_HEADER);
+    const name = raw === null ? null : cleanDisplayName(headerText(raw));
+    if (name) out.authorName = name;
+  }
+  const agent = cleanAgentLabel(bodyAgent) || cleanAgentLabel(oneHeader(req, 'x-agent-name'));
+  if (agent) out.agent = agent;
+  if (TRUST_AGENT_HEADER) {
+    const via = cleanAgentLabel(oneHeader(req, TRUST_AGENT_HEADER));
+    if (via) out.via = via;
+  }
+  return out;
+}
+
+// The signed-in person's display name, as /api/root reports it.
+function nameOf(req) {
+  const { authorName } = attributionFor(req);
+  return authorName ? { name: authorName } : {};
+}
+
 // The author recorded on a write's change-feed event. A verified identity
 // wins; without one, the client's self-reported name (a body author, else the
 // percent-encoded X-Author header), so an anonymous deployment can still tell
@@ -319,6 +400,11 @@ function eventAuthor(req, bodyAuthor) {
     } catch {}
   }
   return named.trim().slice(0, 80) || undefined;
+}
+
+// An event's author with the attribution beside it.
+function eventBy(req, bodyAgent) {
+  return { author: eventAuthor(req), ...attributionFor(req, bodyAgent) };
 }
 
 // Normalized to "" (mounted at /) or "/prefix" with a leading slash and no
@@ -1101,9 +1187,9 @@ function pruneAgentJobs(relPath, data) {
   if (finished.length) wakeAgentWaiters();
 }
 
-function recordCompleted(job, author) {
+function recordCompleted(job, by = {}) {
   recordEvent('completed', { doc: job.path, rel: job.file }, {
-    author,
+    ...by,
     source: job.source,
     jobId: job.id,
     unresolvedCount: job.comments.length,
@@ -1285,7 +1371,7 @@ router.get('/api/root', (req, res) => {
     uploadMaxBytes: UPLOAD_MAX_BYTES,
     defaultVisibility: DEFAULT_VISIBILITY,
     defaultMutations: DEFAULT_MUTATIONS,
-    identity: user ? { user, home: homeSlugFor(user) } : null,
+    identity: user ? { user, home: homeSlugFor(user), ...nameOf(req) } : null,
   });
 });
 
@@ -1471,7 +1557,7 @@ router.post('/api/agent/jobs/:jobId/ack', (req, res) => {
   if (leaseExpired(job)) return res.status(409).json({ error: 'lease expired; poll again before acknowledging' });
   jobs.splice(index, 1);
   writeAgentQueue(jobs);
-  recordCompleted(job, eventAuthor(req));
+  recordCompleted(job, eventBy(req));
   // The page is free again, so a follow-up batch can go out.
   wakeAgentWaiters();
   res.json({ acknowledged: true, id: job.id, path: job.path });
@@ -1542,7 +1628,7 @@ router.post('/api/agent/queue', (req, res) => {
   }
   writeAgentQueue(jobs);
   recordEvent('queued', f, {
-    author: eventAuthor(req),
+    ...eventBy(req),
     source,
     commentCount: batch.length,
     commentIds: batch.map((comment) => comment.id),
@@ -1658,7 +1744,7 @@ router.post('/api/file/comments', (req, res) => {
   const f = resolveFile(req.query.path);
   if (!f) return res.status(404).json({ error: 'not found' });
   if (!requireReadable(req, res, f.rel)) return;
-  const { anchor, text, author, question } = req.body || {};
+  const { anchor, text, author, question, agent } = req.body || {};
   if (!anchor || typeof anchor !== 'object') return res.status(400).json({ error: 'anchor required' });
   if (question !== undefined && typeof question !== 'boolean') return res.status(400).json({ error: 'question must be a boolean' });
   const stored = normalizeAnchor(anchor, f.kind);
@@ -1676,6 +1762,7 @@ router.post('/api/file/comments', (req, res) => {
     anchor: stored,
     text,
     author: authorFrom(req, author),
+    ...attributionFor(req, agent),
     // A question asks the agent for an answer in a reply, not an edit.
     ...(question ? { question: true } : {}),
     resolved: false,
@@ -1684,9 +1771,14 @@ router.post('/api/file/comments', (req, res) => {
   };
   data.comments.push(comment);
   writeComments(f.rel, data);
-  recordEvent('created', f, { commentId: comment.id, author: comment.author });
+  recordEvent('created', f, { commentId: comment.id, ...attributionOf(comment) });
   res.json(comment);
 });
+
+// The author fields of a stored comment or reply, for its change-feed event.
+function attributionOf({ author, authorName, agent, via }) {
+  return { author, authorName, agent, via };
+}
 
 // resolvedBy decides whether a later reply reopens the thread.
 function markResolved(comment, resolved, by = null) {
@@ -1699,7 +1791,7 @@ router.post('/api/file/comments/:cid/replies', (req, res) => {
   const f = resolveFile(req.query.path);
   if (!f) return res.status(404).json({ error: 'not found' });
   if (!requireReadable(req, res, f.rel)) return;
-  const { text, author } = req.body || {};
+  const { text, author, agent } = req.body || {};
   if (!text) return res.status(400).json({ error: 'text required' });
   const data = readComments(f.rel);
   const comment = data.comments.find((c) => c.id === req.params.cid);
@@ -1708,6 +1800,7 @@ router.post('/api/file/comments/:cid/replies', (req, res) => {
     id: newId(),
     text,
     author: authorFrom(req, author),
+    ...attributionFor(req, agent),
     createdAt: new Date().toISOString(),
   };
   comment.replies.push(reply);
@@ -1721,8 +1814,8 @@ router.post('/api/file/comments/:cid/replies', (req, res) => {
     : !comment.resolvedBy || comment.resolvedBy !== reply.author;
   if (reopen) markResolved(comment, false);
   writeComments(f.rel, data);
-  recordEvent('replied', f, { commentId: comment.id, author: reply.author });
-  if (wasResolved && reopen) recordEvent('unresolved', f, { commentId: comment.id, author: reply.author });
+  recordEvent('replied', f, { commentId: comment.id, ...attributionOf(reply) });
+  if (wasResolved && reopen) recordEvent('unresolved', f, { commentId: comment.id, ...attributionOf(reply) });
   res.json(reply);
 });
 
@@ -1733,7 +1826,7 @@ router.post('/api/file/comments/:cid/complete', (req, res) => {
   const f = resolveFile(req.query.path);
   if (!f) return res.status(404).json({ error: 'not found' });
   if (!requireReadable(req, res, f.rel)) return;
-  const { text, author } = req.body || {};
+  const { text, author, agent } = req.body || {};
   if (!text || typeof text !== 'string') return res.status(400).json({ error: 'text required' });
   const data = readComments(f.rel);
   const comment = data.comments.find((candidate) => candidate.id === req.params.cid);
@@ -1742,14 +1835,15 @@ router.post('/api/file/comments/:cid/complete', (req, res) => {
     id: newId(),
     text,
     author: authorFrom(req, author),
+    ...attributionFor(req, agent),
     createdAt: new Date().toISOString(),
   };
   comment.replies.push(reply);
   const wasResolved = comment.resolved;
   if (!wasResolved) markResolved(comment, true, reply.author);
   writeComments(f.rel, data);
-  recordEvent('replied', f, { commentId: comment.id, author: reply.author });
-  if (!wasResolved) recordEvent('resolved', f, { commentId: comment.id, author: reply.author });
+  recordEvent('replied', f, { commentId: comment.id, ...attributionOf(reply) });
+  if (!wasResolved) recordEvent('resolved', f, { commentId: comment.id, ...attributionOf(reply) });
   res.json({ path: f.doc, file: f.rel, reply, comment });
 });
 
@@ -1805,14 +1899,14 @@ router.patch('/api/file/comments/:cid', (req, res) => {
   if (comment.resolved !== wasResolved) {
     recordEvent(comment.resolved ? 'resolved' : 'unresolved', f, {
       commentId: comment.id,
-      author: eventAuthor(req),
+      ...eventBy(req),
     });
   }
   if (reattached) {
-    recordEvent('reattached', f, { commentId: comment.id, author: eventAuthor(req) });
+    recordEvent('reattached', f, { commentId: comment.id, ...eventBy(req) });
   }
   if (restoring) {
-    recordEvent('restored', f, { commentId: comment.id, author: eventAuthor(req) });
+    recordEvent('restored', f, { commentId: comment.id, ...eventBy(req) });
   }
   res.json(comment);
 });
@@ -1829,7 +1923,7 @@ router.delete('/api/file/comments/:cid', (req, res) => {
   const deletedBy = identityFor(req);
   if (deletedBy) removed.deletedBy = deletedBy;
   writeComments(f.rel, data);
-  recordEvent('deleted', f, { commentId: removed.id, author: eventAuthor(req) });
+  recordEvent('deleted', f, { commentId: removed.id, ...eventBy(req) });
   res.json({ ok: true, comment: removed });
 });
 
@@ -2022,6 +2116,7 @@ function uploadAuthor(req) {
 function publishFile(req, res, target, body, source) {
   const updated = fs.existsSync(target.abs);
   const author = uploadAuthor(req);
+  const by = { author, ...attributionFor(req) };
   const index = readVersionIndex(target.rel);
   // Each version is a full copy, so videos keep far fewer.
   const keep = fileKind(target.rel) === 'video' ? VIDEO_VERSIONS_KEEP : VERSIONS_KEEP;
@@ -2037,10 +2132,11 @@ function publishFile(req, res, target, body, source) {
         file: id + path.extname(target.rel),
         modifiedAt,
         bytes: stat.size,
+        ...(prior ? attributionOf(prior) : {}),
         source: prior?.source || null,
         author: prior?.author || null,
         replacedAt: new Date().toISOString(),
-        replacedBy: { source, author },
+        replacedBy: { source, ...by },
       };
       fs.mkdirSync(versionsDir(target.rel), { recursive: true });
       fs.copyFileSync(target.abs, path.join(versionsDir(target.rel), version.file));
@@ -2063,7 +2159,7 @@ function publishFile(req, res, target, body, source) {
   for (const old of index.versions.splice(0, Math.max(0, index.versions.length - keep))) {
     fs.rmSync(path.join(versionsDir(target.rel), old.file), { force: true });
   }
-  index.lastWrite = { at: new Date().toISOString(), modifiedAt, source, author };
+  index.lastWrite = { at: new Date().toISOString(), modifiedAt, source, ...by };
   try {
     writeVersionIndex(target.rel, index);
   } catch (e) {
@@ -2090,6 +2186,7 @@ function publishFile(req, res, target, body, source) {
   audit(req, updated ? 'update' : 'upload', `${target.rel} ${body.length}b source=${source}`);
   const doc = docPathFor(target.rel);
   recordEvent('uploaded', { doc, rel: target.rel }, {
+    ...by,
     author: author || undefined,
     source,
     bytes: body.length,
@@ -2222,7 +2319,7 @@ router.delete(/^\/api\/upload\/(.+)$/, requireUploads, (req, res) => {
   if (!requireMutable(req, res, f.rel)) return;
   fs.unlinkSync(f.abs);
   audit(req, 'delete', f.rel);
-  recordEvent('removed', f, { author: eventAuthor(req) });
+  recordEvent('removed', f, { ...eventBy(req) });
   res.json({ ok: true, path: f.doc, file: f.rel });
 });
 
@@ -2284,7 +2381,7 @@ router.post('/api/move', requireUploads, (req, res) => {
   if (typeof from !== 'string' || typeof to !== 'string' || !from || !to) {
     return res.status(400).json({ error: 'from and to required' });
   }
-  const who = eventAuthor(req);
+  const who = eventBy(req);
   const archived = readArchived();
   const perms = readPerms();
 
@@ -2307,7 +2404,7 @@ router.post('/api/move', requireUploads, (req, res) => {
     const newDoc = docPathFor(target.rel);
     if (newDoc !== f.doc) recordMove(f.doc, newDoc);
     audit(req, 'move', `${f.rel} -> ${target.rel}`);
-    recordEvent('moved', { doc: newDoc, rel: target.rel }, { from: f.doc, author: who });
+    recordEvent('moved', { doc: newDoc, rel: target.rel }, { from: f.doc, ...who });
     return res.json({ path: newDoc, file: target.rel, from: f.doc });
   }
 
@@ -2349,7 +2446,7 @@ router.post('/api/move', requireUploads, (req, res) => {
   writeArchived(archived);
   writePerms(perms);
   audit(req, 'move', `${src.rel}/ -> ${dst.rel}/`);
-  recordEvent('moved', { doc: dst.rel, rel: dst.rel }, { from: src.rel, folder: true, author: who });
+  recordEvent('moved', { doc: dst.rel, rel: dst.rel }, { from: src.rel, folder: true, ...who });
   res.json({ path: dst.rel, from: src.rel, folder: true });
 });
 
@@ -2367,7 +2464,7 @@ router.post('/api/archive', requireUploads, (req, res) => {
   else archived.delete(f.rel);
   writeArchived(archived);
   audit(req, flag ? 'archive' : 'unarchive', f.rel);
-  recordEvent(flag ? 'archived' : 'unarchived', f, { author: eventAuthor(req) });
+  recordEvent(flag ? 'archived' : 'unarchived', f, { ...eventBy(req) });
   res.json({ path: f.doc, file: f.rel, archived: flag });
 });
 
