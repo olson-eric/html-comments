@@ -10,7 +10,7 @@ For a one-page summary of what the app does on the network and the filesystem, i
 
 Please report vulnerabilities privately through GitHub's private vulnerability reporting: open the repository's **Security** tab and choose **Report a vulnerability** (<https://github.com/olson-eric/html-comments/security/advisories/new>). Don't open a public issue.
 
-Include the affected version or commit, how to reproduce the problem, and its impact. You can expect an acknowledgement within 5 business days and an assessment within 14 days. Fixes are released as a new version and announced in a GitHub security advisory and the [changelog](CHANGELOG.md).
+Include the affected version or commit, how to reproduce the problem, and its impact. You can expect an acknowledgement within 5 business days and an assessment within 14 days. Fixes are released as a new version and announced in that version's [changelog](CHANGELOG.md) entry, which the GitHub release notes repeat. Each security fix is marked **Security:** and says which versions were affected and who could trigger it, and affected npm versions are deprecated with a message pointing to the fix. The project doesn't publish GitHub security advisories or request CVEs, so dependency scanners such as Dependabot, `npm audit`, Snyk or Sonatype won't flag affected versions; watch the releases to hear about fixes.
 
 ## Threat model
 
