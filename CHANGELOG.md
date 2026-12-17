@@ -2,6 +2,13 @@
 
 Notable changes to html-comments. Versions follow [Semantic Versioning](https://semver.org/). Each release is a `vX.Y.Z` git tag that matches `version` in `package.json` and both `version` and `appVersion` in the Helm chart; pushing the tag builds and publishes the signed image `ghcr.io/olson-eric/html-comments:X.Y.Z` and chart `oci://ghcr.io/olson-eric/charts/html-comments:X.Y.Z`.
 
+## Unreleased
+
+- `TRUST_DISPLAY_NAME_HEADER` (for example `X-Forwarded-Name`) shows the signed-in person's display name instead of their email, with the email on hover. New comments, replies, uploads, versions and change-feed events store it as `authorName` beside `author`, and `/api/root` returns it as `identity.name`. Ownership, sharing, owner-only mode, home folders and the agent queue still use the email alone.
+- A coding agent that signs in with its person's token can label its writes with `X-Agent-Name`, an `agent` field in a comment or reply body, or `HTML_COMMENTS_AGENT` in the CLI. The viewer shows a badge such as "agent: pi" after the person's name, and the person stays the author, so the agent still receives their queued reviews and sees their private documents.
+- `TRUST_AGENT_HEADER` (for example `X-Akasa-Via: token`, set by the proxy on bearer-token requests) marks those writes "via token" even when the client sends no label.
+- Display names and agent labels are recorded only on requests with a verified identity and are never used for access. They are length-bounded, stripped of control and bidirectional-override characters, and rendered as text.
+
 ## 0.1.3 (2026-12-10)
 
 This release fixes several security vulnerabilities. Upgrade from 0.1.0, 0.1.1 or 0.1.2.
