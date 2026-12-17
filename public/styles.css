@@ -1156,6 +1156,14 @@ button.crumb-dir:hover { background: var(--row-hover); }
   visibility: visible;
   opacity: 1;
 }
+.agent-badge {
+  font-size: 0.68rem;
+  padding: 0.05rem 0.4rem;
+  border-radius: 999px;
+  background: var(--row-hover);
+  color: var(--muted);
+  white-space: nowrap;
+}
 .question-badge {
   font-size: 0.68rem;
   font-weight: 600;

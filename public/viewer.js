@@ -86,9 +86,9 @@ fetch('api/root')
   .then(({ identity }) => {
     if (identity && identity.user) {
       signedInUser = identity.user;
-      authorInput.value = identity.user;
+      authorInput.value = identity.name || identity.user;
       authorInput.disabled = true;
-      authorInput.title = 'Signed in through your organization';
+      authorInput.title = `Signed in through your organization as ${identity.user}`;
       initShare();
       // Owner-only docs show comment actions by author, which needs the name.
       if (state.meta && state.meta.mutations === 'owner') renderSidebar();
@@ -2418,11 +2418,12 @@ function renderThread(comment) {
   header.innerHTML = `
     <div class="thread-quote">${quoteHtml}${orphaned ? `<span class="orphan-badge">${isVideoDoc() ? 'video changed' : 'text changed'}</span>` : ''}${deleted ? '<span class="deleted-badge">deleted</span>' : ''}</div>
     <div class="thread-meta">
-      <strong>${escapeHtml(comment.author)}</strong>
+      <span class="author-slot"></span>
       ${comment.question ? '<span class="question-badge" title="The agent answers in a reply instead of editing">Question</span>' : ''}
       <span>${formatDate(comment.createdAt)}</span>
     </div>
   `;
+  header.querySelector('.author-slot').replaceWith(authorLine(comment));
   wrap.appendChild(header);
 
   if (orphaned) {
@@ -2449,9 +2450,10 @@ function renderThread(comment) {
     const reply = document.createElement('div');
     reply.className = 'reply';
     reply.innerHTML = `
-      <div class="reply-meta"><strong>${escapeHtml(r.author)}</strong> · ${formatDate(r.createdAt)}</div>
+      <div class="reply-meta"><span class="author-slot"></span> · ${formatDate(r.createdAt)}</div>
       <div class="reply-body markdown-body"></div>
     `;
+    reply.querySelector('.author-slot').replaceWith(authorLine(r));
     reply.querySelector('.reply-body').innerHTML = renderMarkdown(r.text);
     wrap.appendChild(reply);
   }
@@ -2610,6 +2612,26 @@ function setActiveComment(commentId, opts = {}) {
       if (opts.scrollSidebar) el.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
     }
   }
+}
+
+// Who wrote a comment or reply: the display name when the proxy sent one,
+// with the canonical identity on hover, and a badge for an agent label or a
+// proxy's token marker. All of it is untrusted text, so it is set as text.
+function authorLine({ author, authorName, agent, via }) {
+  const line = document.createElement('span');
+  line.className = 'author-line';
+  const name = document.createElement('strong');
+  name.textContent = authorName || author || 'Anonymous';
+  if (authorName && author) name.title = author;
+  line.appendChild(name);
+  for (const label of [agent && `agent: ${agent}`, via && `via ${via}`]) {
+    if (!label) continue;
+    const badge = document.createElement('span');
+    badge.className = 'agent-badge';
+    badge.textContent = label;
+    line.append(' ', badge);
+  }
+  return line;
 }
 
 function escapeHtml(s) {

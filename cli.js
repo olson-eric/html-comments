@@ -5,9 +5,13 @@ const path = require('path');
 const { spawn } = require('child_process');
 
 const DEFAULT_SERVER = process.env.HTML_COMMENTS_URL || 'http://localhost:4747';
-const DEFAULT_HEADERS = process.env.HTML_COMMENTS_TOKEN
-  ? { Authorization: `Bearer ${process.env.HTML_COMMENTS_TOKEN}` }
-  : {};
+// Names the coding agent (pi, claude, codex) beside the verified person on
+// every write. The server keeps the same safe characters and length.
+const AGENT_LABEL = String(process.env.HTML_COMMENTS_AGENT || '').replace(/[^A-Za-z0-9 ._+-]+/g, ' ').trim().slice(0, 40);
+const DEFAULT_HEADERS = {
+  ...(process.env.HTML_COMMENTS_TOKEN ? { Authorization: `Bearer ${process.env.HTML_COMMENTS_TOKEN}` } : {}),
+  ...(AGENT_LABEL ? { 'X-Agent-Name': AGENT_LABEL } : {}),
+};
 const DEFAULT_AUTHOR = process.env.HTML_COMMENTS_AUTHOR || 'agent';
 // Names the agent on writes whose body has no author field (publish, resolve,
 // queue), so their change-feed events carry it when no identity header is set.
@@ -160,6 +164,7 @@ function help() {
     options: {
       '--server <url>': 'Override HTML_COMMENTS_URL',
       HTML_COMMENTS_TOKEN: 'Optional bearer token sent without displaying it',
+      HTML_COMMENTS_AGENT: 'Agent label, such as pi or claude, shown beside the verified person on their comments, replies and uploads (letters, digits, space and ._+-, up to 40 characters)',
       HTML_COMMENTS_AUTHOR: 'Author of replies and of publish, resolve, and queue events when no verified proxy identity is present (default: agent)',
       HTML_COMMENTS_STATE: `Where publish remembers what it last wrote (default: ${STATE_FILE})`,
     },

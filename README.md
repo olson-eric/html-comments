@@ -159,7 +159,10 @@ package isn't published, run it from your clone as `node cli.js …`, or run
 `HTML_COMMENTS_TOKEN` to send a bearer token through an authenticating proxy.
 Replies, and the events written by `publish`, `resolve`, and `queue <doc>`, use
 `agent` as their author unless `HTML_COMMENTS_AUTHOR` is set or a verified proxy
-identity overrides it. `queue <doc> [--source name]` queues a document's open
+identity overrides it. Behind a proxy that verifies the person's token, set
+`HTML_COMMENTS_AGENT` (for example `pi`, `claude` or `codex`) to tag every write
+with that label as `X-Agent-Name`; the verified person stays the author (see
+[Agent attribution](#agent-attribution)). `queue <doc> [--source name]` queues a document's open
 comments and records `cli` (or the given name) as the batch's source.
 Running it with no arguments shows the live review inbox and a suggested next
 command rather than generic help.
@@ -402,6 +405,8 @@ curl -s "http://localhost:4747/api/updates?since=$SINCE" \
 
 For deployments that serve sensitive documents behind an authenticating proxy. Each flag defaults to today's behavior. Values are parsed strictly: an unrecognized value stops startup with `{"fatal":"<code>"}` rather than leaving the flag silently off.
 
+- `TRUST_DISPLAY_NAME_HEADER` (default unset) — name of a request header carrying the signed-in person's display name, e.g. `X-Forwarded-Name`. Read only on a request with an identity from `TRUST_IDENTITY_HEADER`. New comments, replies, uploads, versions and change-feed events store it as `authorName` beside `author`, `/api/root` returns it as `identity.name`, and the viewer shows it with the email on hover. It is display text only: ownership, sharing, author-only checks, home folders and the agent queue still use the email. Control and bidirectional-override characters are dropped, it is cut to 80 characters, and a repeated header, or one longer than 320 bytes, is ignored. UTF-8 values are decoded. **Set it only when your proxy strips inbound copies**, like the identity header.
+- `TRUST_AGENT_HEADER` (default unset) — name of a request header your proxy sets on requests that used a bearer token instead of a browser session, e.g. `X-Akasa-Via: token`. Read only on a request with an identity; its value is stored as `via` and shown as "via token", so automated writes are marked even when the client sends no agent label. The proxy must strip inbound copies.
 - `REQUIRE_IDENTITY` (default `0`; `1` to enable) — identity fails closed. Requires `TRUST_IDENTITY_HEADER` (startup fails with `identity_header_unset` otherwise). Every request except `GET`/`HEAD` of exactly the root `/health` must carry one header line with one email-shaped value of at most 254 characters; anything else (missing, empty, repeated, a comma list, not an email, too long) gets `401 {"error":"identity_required"}` before the body is parsed or any route runs. The value is used unchanged (never trimmed or truncated) for authorship, sharing and events, and a client-supplied `author` is never used.
 - `COMMENT_TEXT_EDITS` (default `on`; `off` to disable) — a `PATCH /api/file/comments/:cid` body must be exactly one of `{"resolved": true|false}` (resolve or reopen), `{"anchor": {...}}` (reattach; the old anchor is kept in `previousAnchors` and a `reattached` event is recorded) or `{"deleted": false}` (restore). A body carrying `text` gets `403 {"error":"text_edits_disabled"}`; any other shape (an unknown key, two keys, `deleted: true`, an empty body) gets `400 {"error":"patch_shape"}`. Both are rejected before anything is read or written.
 - `LOG_MODE` (default unset; `counts` to enable) — nothing request-derived (body, path, query, identity, error message or stack) is written to stdout or stderr. A final error handler answers every error with a fixed code: `body_parse` (400), `body_too_large` (413), `bad_request` (400, e.g. an undecodable URL), `send_file` (404 or 500) or `internal` (500). Codes, plus `event_write` for a failed event-log append, are summed into one `{"errors":{"<code>":n}}` line on stderr per minute, only when something failed. Audit lines keep only the action (`{"audit":"upload"}`), startup prints `{"info":"listening"}`, and an uncaught exception or unhandled rejection prints `{"fatal":"uncaught_exception"}` / `{"fatal":"unhandled_rejection"}` and exits so the supervisor restarts the process.
@@ -567,6 +572,15 @@ Be deliberate about the access model — the app itself has no auth; the deploym
 
 The proxy **must strip inbound copies** of the identity header before setting its own, or any client can spoof identities. With this shape, sharing is fully enforced for every request: your agent sees exactly the documents you can see, and the CEO's private docs are private against humans and agents alike. Teams bringing their own auth just need their sidecar to do one thing: turn "who is this request from" into one trusted header.
 
+#### Agent attribution
+
+An agent that authenticates with its person's token writes as that person, so it can reply to their queued reviews, see their private documents and change their own comments in owner-only mode. To show which writes came from an agent, it adds a label beside the person instead of a separate service identity:
+
+- The `X-Agent-Name` header, or an `agent` field in a comment or reply body (`HTML_COMMENTS_AGENT` in the CLI), names the agent, e.g. `pi`. Only letters, digits, spaces and `._+-` are kept, up to 40 characters; a value longer than 1,000 characters is ignored.
+- `TRUST_AGENT_HEADER` lets the proxy mark token requests itself, as `via`.
+
+Both are recorded only on requests with a verified identity and never replace `author`, so a label can't make a write look like someone else's or pass an ownership, sharing, author-only or queue check. The viewer shows them as a badge after the name, e.g. **Alice Liddell** `agent: pi` or `via token`, always as text. The agent label is the client's own claim about which tool it is; treat it as a hint, and `via` as the proxy's word.
+
 **Fallback: a trusted internal route.** If your agents can't carry a token, the older pattern still works: let them reach the pod directly (cluster-internal Service DNS, VPN/Tailscale, `kubectl port-forward`), bypassing the proxy. Requests on that route carry no identity, so they're attributed to the author the agent supplies — and under sharing they're treated as anonymous: they can read and write only "everyone" documents and can never see or modify restricted ones. The consequence to be clear-eyed about: **anyone who can reach the pod directly can read and write every *unrestricted* document under any name.** Only run writable deployments where that network boundary holds (private cluster networks, VPNs).
 
 ## Security notes
@@ -584,6 +598,8 @@ API requests, and any request that changes something, are refused with `403 {"er
 Markdown is rendered with HTML escaped and link/image URLs restricted to http(s)/mailto/relative. There is no authentication — put it behind your dev-server's auth (basic auth, Tailscale, etc.) if you want to share with coworkers over the public internet.
 
 `/raw/` refuses service-worker script requests, so a served page's script can't install a worker that outlives the page.
+
+Display names (`TRUST_DISPLAY_NAME_HEADER`), agent labels (`X-Agent-Name`, `agent`) and the proxy's token marker (`TRUST_AGENT_HEADER`) are stored as untrusted text: bounded in length, stripped of control and bidirectional-override characters with single-pass character-class replacements, recorded only beside a verified identity, and rendered in the viewer with `textContent`, never as HTML. No check ever compares them.
 
 Per-document sharing is an access-control layer *on top of* the deployment's auth, not a replacement for it: it's only as trustworthy as the identity header your proxy sets, and it does nothing on deployments where requests can reach the app without one.
 
