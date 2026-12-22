@@ -37,6 +37,17 @@
     return best;
   }
 
+  // The same words elsewhere on the page are not the commented text. Accept a
+  // match that stayed near its old offset, has some of its old context, or is
+  // long enough to be recognised on its own. An anchor without context
+  // (created through the API) can't be checked.
+  function isSameText(text, start, length, anchor, occurrences) {
+    if (!anchor.contextBefore && !anchor.contextAfter) return true;
+    if (Math.abs(start - anchor.startIdx) <= Math.max(40, anchor.quote.length)) return true;
+    if (contextScore(text, start, length, anchor) >= 6) return true;
+    return occurrences === 1 && anchor.quote.length >= 40;
+  }
+
   function occurrencesOf(text, needle) {
     const found = [];
     if (!needle) return found;
@@ -145,7 +156,9 @@
     const exact = occurrencesOf(fullText, quote);
     if (exact.length) {
       const found = chooseOccurrence(fullText, exact, quote.length, anchor);
-      return { startIdx: found, length: quote.length, method: 'exact' };
+      return isSameText(fullText, found, quote.length, anchor, exact.length)
+        ? { startIdx: found, length: quote.length, method: 'exact' }
+        : fuzzyMatch(fullText, anchor);
     }
 
     const textNorm = normalized(fullText);
@@ -166,7 +179,9 @@
           best = range;
         }
       }
-      return { ...best, method: 'whitespace' };
+      return isSameText(fullText, best.startIdx, best.length, anchor, ranges.length)
+        ? { ...best, method: 'whitespace' }
+        : fuzzyMatch(fullText, anchor);
     }
 
     return fuzzyMatch(fullText, anchor);
