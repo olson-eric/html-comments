@@ -217,6 +217,13 @@ test('reply leaves a resolved thread resolved unless --reopen is passed', async 
   assert.strictEqual((await state()).resolved, true);
   await run('reply', 'replies', comment.id, 'Needs another look', '--reopen');
   assert.strictEqual((await state()).resolved, false);
+
+  fs.writeFileSync(path.join(ROOT, 'replies.md'), '# Renamed replies\n');
+  await run('reply', 'replies', comment.id, 'Changed: renamed it', '--now', 'Renamed replies', '--resolve');
+  const replaced = await state();
+  assert.strictEqual(replaced.resolved, true);
+  assert.strictEqual(replaced.anchor.quote, 'Renamed replies');
+  assert.strictEqual(replaced.anchor.replaces, 'Replies');
 });
 
 test('agent CLI fails loudly on unknown commands', async () => {

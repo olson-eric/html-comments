@@ -955,6 +955,12 @@ button.crumb-dir:hover { background: var(--row-hover); }
   margin-bottom: 0.4rem;
   font-style: italic;
 }
+.replaced-quote {
+  display: block;
+  margin-bottom: 0.15rem;
+  text-decoration-thickness: 1px;
+  opacity: 0.8;
+}
 .orphan-badge {
   display: inline-block;
   margin-left: 0.5rem;

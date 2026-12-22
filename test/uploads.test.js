@@ -247,6 +247,85 @@ test('upload API', async (t) => {
     assert.ok(events.some((e) => e.kind === 'reattached' && e.path === 'anchors/manual'));
   });
 
+  await t.test('a reply with now moves the comment to the text that replaced it', async () => {
+    const publish = (name, text) =>
+      fetch(`${base}/api/upload/replaced/${name}.html`, { method: 'PUT', body: `<html><body>${text}</body></html>` });
+    const comment = async (name, quote, text) => {
+      const startIdx = text.indexOf(quote);
+      const res = await fetch(`${base}/api/file/comments?path=replaced/${name}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          anchor: {
+            startIdx, length: quote.length, quote,
+            contextBefore: text.slice(Math.max(0, startIdx - 40), startIdx),
+            contextAfter: text.slice(startIdx + quote.length, startIdx + quote.length + 40),
+          },
+          text: 'rewrite this', author: 'reviewer',
+        }),
+      });
+      return res.json();
+    };
+    const send = (name, id, route, body) => fetch(`${base}/api/file/comments/${id}/${route}?path=replaced/${name}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ author: 'agent', ...body }),
+    });
+    const stored = async (name) => (await (await fetch(`${base}/api/file?path=replaced/${name}`)).json()).comments[0];
+
+    // The new text also appears in the intro, farther from where the old
+    // text was; the nearer copy is chosen. The source wraps it across lines.
+    const before = 'Intro: Slack messages, in both directions, are logged. Bullets: A Slack DM. Then email. Footer.';
+    await publish('bullet', before);
+    const { id } = await comment('bullet', 'A Slack DM', before);
+    const after = 'Intro: Slack messages, in both directions, are logged. Bullets: Slack messages,\n  in both directions. Then email. Footer.';
+    await publish('bullet', after);
+    const done = await send('bullet', id, 'complete', { text: 'Changed: covers both directions', now: 'Slack messages, in both directions' });
+    assert.equal(done.status, 200);
+    const moved = (await done.json()).comment;
+    assert.equal(moved.resolved, true);
+    assert.equal(moved.anchor.startIdx, after.lastIndexOf('Slack messages,'));
+    assert.equal(moved.anchor.quote, 'Slack messages,\n  in both directions');
+    assert.equal(moved.anchor.replaces, 'A Slack DM');
+    assert.equal(moved.anchor.contextBefore, after.slice(0, moved.anchor.startIdx).slice(-40));
+    assert.equal(moved.anchor.contextAfter, '. Then email. Footer.');
+    assert.deepEqual(moved.previousAnchors.map((a) => a.quote), ['A Slack DM']);
+    const events = (await (await fetch(`${base}/api/updates`)).json()).events;
+    assert.ok(events.some((e) => e.kind === 'reattached' && e.path === 'replaced/bullet' && e.commentId === id && e.author === 'agent'));
+
+    // Republishing with more text above keeps the comment on the new text.
+    await publish('bullet', `New first line. ${after}`);
+    const republished = await stored('bullet');
+    assert.equal(republished.anchor.startIdx, 'New first line. '.length + after.lastIndexOf('Slack messages,'));
+    assert.equal(republished.anchor.replaces, 'A Slack DM');
+    assert.equal(republished.anchor.stale, undefined);
+
+    // Text that is not on the page is refused, on either route, and nothing
+    // is written: no reply, no resolve, no new anchor.
+    const text = 'Keep this sentence as it is.';
+    await publish('missing', text);
+    const missing = await comment('missing', 'as it is', text);
+    for (const route of ['complete', 'replies']) {
+      const refused = await send('missing', missing.id, route, { text: 'Changed', now: 'not on the page' });
+      assert.equal(refused.status, 409);
+      assert.match((await refused.json()).error, /now was not found in the published page; publish first/);
+    }
+    const unchanged = await stored('missing');
+    assert.deepEqual(unchanged.replies, []);
+    assert.equal(unchanged.resolved, false);
+    assert.equal(unchanged.anchor.quote, 'as it is');
+    assert.equal(unchanged.previousAnchors, undefined);
+    assert.equal((await send('missing', missing.id, 'replies', { text: 'Changed', now: '  ' })).status, 400);
+
+    // A plain reply can carry now too, and leaves the thread open.
+    const reply = await send('missing', missing.id, 'replies', { text: 'Changed', now: 'Keep this' });
+    assert.equal(reply.status, 200);
+    const replaced = await stored('missing');
+    assert.equal(replaced.anchor.replaces, 'as it is');
+    assert.equal(replaced.replies.length, 1);
+    assert.equal(replaced.resolved, false);
+  });
+
   await t.test('identity header stamps authorship, overriding the body author', async () => {
     const res = await fetch(`${base}/api/file/comments?path=docs/spec`, {
       method: 'POST',
