@@ -2,6 +2,10 @@
 
 Notable changes to html-comments. Versions follow [Semantic Versioning](https://semver.org/). Each release is a `vX.Y.Z` git tag that matches `version` in `package.json` and both `version` and `appVersion` in the Helm chart; pushing the tag builds and publishes the signed image `ghcr.io/olson-eric/html-comments:X.Y.Z` and chart `oci://ghcr.io/olson-eric/charts/html-comments:X.Y.Z`.
 
+## Unreleased
+
+- A comment no longer jumps to the same words elsewhere on the page when its text is rewritten. For example, a comment on a bullet "A Slack DM" used to move into a heading "A Slack DM reaches the right orchestrator" once the bullet was rewritten. An exact or whitespace-only match now counts only when it is near the comment's old position, keeps some of its surrounding text, or is a unique passage of 40 or more characters; otherwise the comment shows **text changed**. A short quote that moves far away and loses all its surrounding text now shows text changed too. Comments that already jumped stay where they are and need re-attaching by hand.
+
 ## 0.1.4 (2026-12-17)
 
 - `TRUST_DISPLAY_NAME_HEADER` (for example `X-Forwarded-Name`) shows the signed-in person's display name instead of their email, with the email on hover. New comments, replies, uploads, versions and change-feed events store it as `authorName` beside `author`, and `/api/root` returns it as `identity.name`. Ownership, sharing, owner-only mode, home folders and the agent queue still use the email alone.
