@@ -32,6 +32,8 @@ function fail(code, message, hint, exitCode = 1, details = null) {
   process.exitCode = exitCode;
 }
 
+const NOW_HINT = ' If you rewrote the commented text, publish first, then pass the new text with --now "<new text>".';
+
 function takeOption(args, name, fallback = null) {
   const index = args.indexOf(name);
   if (index === -1) return fallback;
@@ -152,7 +154,7 @@ function help() {
       'html-comments queue <doc> [--source name]': 'Queue a document\'s open comments for an agent, recording who queued them (default source: cli)',
       'html-comments poll [--path doc] [--timeout seconds] [--lease seconds]': `Lease a feedback batch, waiting up to ${DEFAULT_POLL_TIMEOUT}s by default; with --path and nothing queued, return that page's open comments`,
       'html-comments ack <job-id> <lease-id>': 'Acknowledge and remove a completed feedback batch',
-      'html-comments reply <doc> <comment-id> <text> [--resolve] [--reopen] [--stdin]': 'Reply, optionally resolving atomically; a reply leaves a resolved thread resolved unless --reopen is passed',
+      'html-comments reply <doc> <comment-id> <text> [--now <new text>] [--resolve] [--reopen] [--stdin]': 'Reply, optionally resolving atomically; a reply leaves a resolved thread resolved unless --reopen is passed. After rewriting the commented text and publishing, --now names the new text so the comment moves to it',
       'html-comments resolve <doc> <comment-id>': 'Resolve a comment thread',
       'html-comments publish <file> [--to path] [--force]': 'Publish or update an artifact; refuses to overwrite changes made since this publisher last wrote or fetched it unless --force',
       'html-comments fetch <doc> --out <file> [--version id]': 'Download the live file (or a previous version) so local changes can be merged into it',
@@ -229,7 +231,7 @@ async function main() {
     const result = await request(server, '/api/file', {}, { path: doc });
     if (includeContent) result.content = await request(server, '/api/file/html', {}, { path: doc });
     result.next_step = result.comments.some((comment) => !comment.resolved)
-      ? 'After applying feedback, run `html-comments reply <doc> <comment-id> "what changed" --resolve`.'
+      ? 'After applying feedback, run `html-comments reply <doc> <comment-id> "what changed" --resolve`.' + NOW_HINT
       : 'No open comments remain.';
     return output(result);
   }
@@ -276,13 +278,13 @@ async function main() {
       if (result?.job) {
         return output({
           review: result.job,
-          next_step: 'Apply each comment, then reply and resolve its thread. Finally run `html-comments ack <job-id> <lease-id>`.' + questions,
+          next_step: 'Apply each comment, then reply and resolve its thread.' + NOW_HINT + ' Finally run `html-comments ack <job-id> <lease-id>`.' + questions,
         });
       }
       if (result?.review) {
         return output({
           review: result.review,
-          next_step: 'Apply each comment, then reply and resolve its thread. Nothing was queued, so there is nothing to ack.' + questions,
+          next_step: 'Apply each comment, then reply and resolve its thread.' + NOW_HINT + ' Nothing was queued, so there is nothing to ack.' + questions,
         });
       }
     }
@@ -304,18 +306,19 @@ async function main() {
     const resolve = takeFlag(args, '--resolve');
     const reopen = takeFlag(args, '--reopen');
     const stdin = takeFlag(args, '--stdin');
+    const now = takeOption(args, '--now', null);
     const doc = args.shift();
     const commentId = args.shift();
     if (stdin && args.length) throw new Error('reply text cannot be supplied with --stdin');
     const text = stdin ? await readStdin() : args.join(' ');
-    if (!doc || !commentId || !text.trim()) throw new Error('usage: html-comments reply <doc> <comment-id> <text> [--resolve] [--reopen] [--stdin]');
+    if (!doc || !commentId || !text.trim()) throw new Error('usage: html-comments reply <doc> <comment-id> <text> [--now <new text>] [--resolve] [--reopen] [--stdin]');
     if (resolve && reopen) throw new Error('--resolve and --reopen cannot be combined');
     const route = `/api/file/comments/${encodeURIComponent(commentId)}/${resolve ? 'complete' : 'replies'}`;
     const result = await request(server, route, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       // An agent's follow-up note on a resolved thread should not reopen it.
-      body: JSON.stringify({ text, author: DEFAULT_AUTHOR, ...(resolve ? {} : { reopen }) }),
+      body: JSON.stringify({ text, author: DEFAULT_AUTHOR, ...(now === null ? {} : { now }), ...(resolve ? {} : { reopen }) }),
     }, { path: doc });
     return output({ ...result, next_step: resolve ? 'Thread resolved. Continue with the next open comment.' : 'Reply added.' });
   }

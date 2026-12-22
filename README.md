@@ -176,6 +176,7 @@ html-comments queue                                # non-destructive inspection
 html-comments queue docs/spec --source router      # queue a page's open comments
 html-comments poll --path docs/spec --lease 300    # lease this document, or get its open comments
 html-comments reply docs/spec <cid> "Applied" --resolve
+html-comments reply docs/spec <cid> "Changed: …" --now "the new text" --resolve
 printf 'Applied the requested changes\n' | html-comments reply docs/spec <cid> --stdin --resolve
 html-comments ack <job-id> <lease-id>               # remove completed job
 html-comments publish spec.html --to docs/spec.html
@@ -196,6 +197,14 @@ anyway, and the replaced content is still kept as a version.
 
 A `reply` from the CLI leaves a resolved thread resolved. Pass `--reopen` to
 reopen it.
+
+When you rewrote the commented text, publish first, then pass the new text
+with `--now`. The comment moves to that text, and the viewer shows the old
+text struck through above it. If the new text appears more than once, the copy
+nearest the old text is chosen. If it isn't on the published page, the reply is
+refused and nothing is written. Leave out `--now` when you deleted the text.
+The server only sees text in the HTML itself, so `--now` can't find text a
+page's scripts write, and it doesn't apply to images, PDFs or videos.
 
 Commands write structured JSON to stdout. Long-poll status is written only to
 stderr, so stdout remains safe to pipe into `jq`. `poll` waits at most 60
@@ -240,8 +249,8 @@ Documents restricted via sharing return 404 on every route (tree, file, comments
 | --- | --- | --- | --- |
 | `GET` | `/api/file/comments?path=...&status=open\|resolved\|all\|deleted` | — | List comments. `all` still excludes soft-deleted threads; use `deleted` for the trash view. |
 | `POST` | `/api/file/comments?path=...` | `{ anchor, text, author?, question? }` — `question: true` asks the agent for an answer instead of an edit; anchor is `{ startIdx, length, quote?, contextBefore?, contextAfter? }` for text or `{ x, y, w, h, pageNumber?, pageWidth?, pageHeight?, imageWidth?, imageHeight?, imageSrc?, imageIndex?, imageOccurrence? }` for PDF/image regions; `pageNumber` is required for PDFs | Create a comment |
-| `POST` | `/api/file/comments/:cid/replies?path=...` | `{ text, author?, reopen? }` | Reply on a thread. A reply on a resolved thread reopens it unless its author is the one who resolved it (`resolvedBy`). `reopen: true\|false` overrides that rule. |
-| `POST` | `/api/file/comments/:cid/complete?path=...` | `{ text, author? }` | Atomically reply and resolve—the normal agent completion action |
+| `POST` | `/api/file/comments/:cid/replies?path=...` | `{ text, author?, reopen?, now? }` | Reply on a thread. A reply on a resolved thread reopens it unless its author is the one who resolved it (`resolvedBy`). `reopen: true\|false` overrides that rule. `now` is the text that replaced the commented text on the published page: the comment moves to it in the same write, with the old anchor kept in `previousAnchors`, `anchor.replaces` set to the old quote, and a `reattached` event. Any run of whitespace in `now` matches any other; of several matches, the one nearest the old text wins. Text that isn't on the page returns `409` and writes nothing. |
+| `POST` | `/api/file/comments/:cid/complete?path=...` | `{ text, author?, now? }` | Atomically reply and resolve—the normal agent completion action. `now` works as for replies. |
 | `PATCH` | `/api/file/comments/:cid?path=...` | `{ resolved?: boolean, text?: string, anchor?: object, deleted?: false }` | Resolve/edit, manually re-attach with a replacement anchor, or restore a soft-deleted thread with `{ "deleted": false }` |
 | `DELETE` | `/api/file/comments/:cid?path=...` | — | Soft-delete. The thread is removed from normal and agent views but retained with `deletedAt` for restoration. |
 

@@ -2400,6 +2400,16 @@ function renderSidebar() {
   }
 }
 
+// The text an agent's reply replaced (anchor.replaces). After several
+// replacements in a row, the first: the text the reviewer commented on.
+function replacedQuote(comment) {
+  if (typeof comment.anchor?.replaces !== 'string') return null;
+  let first = comment.anchor.replaces;
+  const previous = comment.previousAnchors || [];
+  for (let i = previous.length - 1; i >= 0 && typeof previous[i]?.replaces === 'string'; i--) first = previous[i].replaces;
+  return first;
+}
+
 function renderThread(comment) {
   const wrap = document.createElement('div');
   const deleted = !!comment.deletedAt;
@@ -2410,9 +2420,11 @@ function renderThread(comment) {
     if (e.target.closest('button, textarea, input')) return;
     setActiveComment(comment.id, { scrollFrame: true });
   });
+  const replaced = replacedQuote(comment);
   const quoteHtml = isRegionAnchor(comment.anchor)
     ? escapeHtml(anchorLabel(comment.anchor))
-    : `“${escapeHtml(truncate(comment.anchor.quote, 140))}”`;
+    : (replaced === null ? '' : `<s class="replaced-quote" title="Replaced by the text below">“${escapeHtml(truncate(replaced, 140))}”</s>`) +
+      `“${escapeHtml(truncate(comment.anchor.quote, 140))}”`;
   const header = document.createElement('div');
   header.className = 'thread-header';
   header.innerHTML = `

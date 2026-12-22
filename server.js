@@ -4,7 +4,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { renderMarkdown } = require('./public/markdown.js');
-const { resolveAnchor } = require('./public/anchor-resolver.js');
+const { resolveAnchor, nearestPosition } = require('./public/anchor-resolver.js');
 
 const argv = process.argv.slice(2);
 if (argv.includes('--help') || argv.includes('-h')) {
@@ -1787,6 +1787,63 @@ function markResolved(comment, resolved, by = null) {
   else delete comment.resolvedBy;
 }
 
+// An agent that rewrote the commented text names the new text (`now`), and the
+// comment moves to it. The text must be on the page as published now: when it
+// is missing, the reply is refused rather than attached to a guess. Line
+// wrapping may differ from the agent's copy, so any run of whitespace matches
+// any other. Several matches: the one nearest where the old text was.
+function replacementAnchor(f, comment, now) {
+  if (typeof now !== 'string' || !now.trim()) return { status: 400, error: 'now must be a non-empty string' };
+  const old = comment.anchor;
+  if (!old || old.type === 'region' || typeof old.startIdx !== 'number') {
+    return { status: 400, error: 'now only applies to comments on text' };
+  }
+  const fullText = renderedTextForFile(f);
+  if (fullText === null) return { status: 400, error: 'now only applies to HTML, Markdown and JSON documents' };
+  const words = now.trim().split(/\s+/).map((word) => word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+  const matches = [...fullText.matchAll(new RegExp(words.join('\\s+'), 'g'))];
+  if (!matches.length) {
+    return {
+      status: 409,
+      error: isScripted(f)
+        ? 'now was not found in the published page. Text written by the page\'s scripts can\'t be found; leave out now, or pass text that is in the HTML itself'
+        : 'now was not found in the published page; publish first, then reply',
+    };
+  }
+  const origin = nearestPosition(fullText, old).startIdx;
+  const best = matches.reduce((a, b) => (Math.abs(b.index - origin) < Math.abs(a.index - origin) ? b : a));
+  const startIdx = best.index;
+  const end = startIdx + best[0].length;
+  return {
+    anchor: {
+      startIdx,
+      length: best[0].length,
+      quote: best[0],
+      contextBefore: fullText.slice(Math.max(0, startIdx - 40), startIdx),
+      contextAfter: fullText.slice(end, end + 40),
+      // Only set here: a manual re-attach may pick unrelated text.
+      replaces: old.quote || '',
+    },
+  };
+}
+
+// Run before any change, so a refused `now` writes nothing.
+function findReplacement(req, res, f, comment) {
+  if (req.body.now === undefined) return null;
+  const found = replacementAnchor(f, comment, req.body.now);
+  if (found.error) {
+    res.status(found.status).json({ error: found.error });
+    return false;
+  }
+  return found.anchor;
+}
+
+function applyReplacement(comment, anchor) {
+  comment.previousAnchors = comment.previousAnchors || [];
+  comment.previousAnchors.push(comment.anchor);
+  comment.anchor = anchor;
+}
+
 router.post('/api/file/comments/:cid/replies', (req, res) => {
   const f = resolveFile(req.query.path);
   if (!f) return res.status(404).json({ error: 'not found' });
@@ -1796,6 +1853,8 @@ router.post('/api/file/comments/:cid/replies', (req, res) => {
   const data = readComments(f.rel);
   const comment = data.comments.find((c) => c.id === req.params.cid);
   if (!comment || comment.deletedAt) return res.status(404).json({ error: 'comment not found' });
+  const replacement = findReplacement(req, res, f, comment);
+  if (replacement === false) return;
   const reply = {
     id: newId(),
     text,
@@ -1813,8 +1872,10 @@ router.post('/api/file/comments/:cid/replies', (req, res) => {
     ? req.body.reopen
     : !comment.resolvedBy || comment.resolvedBy !== reply.author;
   if (reopen) markResolved(comment, false);
+  if (replacement) applyReplacement(comment, replacement);
   writeComments(f.rel, data);
   recordEvent('replied', f, { commentId: comment.id, ...attributionOf(reply) });
+  if (replacement) recordEvent('reattached', f, { commentId: comment.id, ...attributionOf(reply) });
   if (wasResolved && reopen) recordEvent('unresolved', f, { commentId: comment.id, ...attributionOf(reply) });
   res.json(reply);
 });
@@ -1831,6 +1892,8 @@ router.post('/api/file/comments/:cid/complete', (req, res) => {
   const data = readComments(f.rel);
   const comment = data.comments.find((candidate) => candidate.id === req.params.cid);
   if (!comment || comment.deletedAt) return res.status(404).json({ error: 'comment not found' });
+  const replacement = findReplacement(req, res, f, comment);
+  if (replacement === false) return;
   const reply = {
     id: newId(),
     text,
@@ -1841,8 +1904,10 @@ router.post('/api/file/comments/:cid/complete', (req, res) => {
   comment.replies.push(reply);
   const wasResolved = comment.resolved;
   if (!wasResolved) markResolved(comment, true, reply.author);
+  if (replacement) applyReplacement(comment, replacement);
   writeComments(f.rel, data);
   recordEvent('replied', f, { commentId: comment.id, ...attributionOf(reply) });
+  if (replacement) recordEvent('reattached', f, { commentId: comment.id, ...attributionOf(reply) });
   if (!wasResolved) recordEvent('resolved', f, { commentId: comment.id, ...attributionOf(reply) });
   res.json({ path: f.doc, file: f.rel, reply, comment });
 });
