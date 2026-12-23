@@ -2,8 +2,9 @@
 
 Notable changes to html-comments. Versions follow [Semantic Versioning](https://semver.org/). Each release is a `vX.Y.Z` git tag that matches `version` in `package.json` and both `version` and `appVersion` in the Helm chart; pushing the tag builds and publishes the signed image `ghcr.io/olson-eric/html-comments:X.Y.Z` and chart `oci://ghcr.io/olson-eric/charts/html-comments:X.Y.Z`.
 
-## Unreleased
+## 0.1.5 (2026-12-23)
 
+- `html-comments reply --now "<new text>"`, or a `now` field on the replies and complete routes, lets an agent say what replaced the commented text. After publishing, the comment moves to that text in the same write as the reply and resolve, and the viewer shows the old text struck through above it. If the text appears more than once, the copy nearest the old position wins. If it isn't on the published page, the reply is refused with 409 and nothing is written. The old anchor is kept in `previousAnchors`, the new anchor's `replaces` holds the old quote, and a `reattached` event is recorded. `--now` sees only text in the HTML itself, not text a page's scripts write, and doesn't apply to images, PDFs or videos.
 - A comment no longer jumps to the same words elsewhere on the page when its text is rewritten. For example, a comment on a bullet "A Slack DM" used to move into a heading "A Slack DM reaches the right orchestrator" once the bullet was rewritten. An exact or whitespace-only match now counts only when it is near the comment's old position, keeps some of its surrounding text, or is a unique passage of 40 or more characters; otherwise the comment shows **text changed**. A short quote that moves far away and loses all its surrounding text now shows text changed too. Comments that already jumped stay where they are and need re-attaching by hand.
 
 ## 0.1.4 (2026-12-17)
